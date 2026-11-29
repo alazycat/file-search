@@ -230,7 +230,8 @@ crates/
 │                                     watch=notify 监听 + 350ms 批量去抖。repaint 通过
 │                                     RepaintFn 回调注入，编排层不依赖 GUI 框架
 ├── clean/      file-search-clean     磁盘清理：junk 规则、目录测量、大文件/目录聚合、软件占用、安全删除
-├── gui/        file-search-gui       egui/eframe 界面（bin: file-search）
+├── gui/        file-search-gui       gpui-kit 界面（bin: file-search；GPUI GPU 渲染 +
+│                                     GPUI Component 组件库，Windows 图标经 build.rs 嵌入 exe 资源）
 └── cli/        file-search-cli       命令行入口（bin: fsearch）
 ```
 

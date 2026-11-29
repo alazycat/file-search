@@ -1,6 +1,6 @@
 [package]
 name = "file-search-gui"
-description = "Desktop UI for the file-search tool (egui/eframe)"
+description = "Desktop UI for the file-search tool (gpui-kit)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,4 +18,7 @@ file-search-service = { workspace = true }
 file-search-clean = { workspace = true }
 file-search-platform = { workspace = true }
 file-search-util = { workspace = true }
-eframe = { workspace = true }
+gpui-kit = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = { workspace = true }

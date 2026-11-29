@@ -19,6 +19,7 @@
 | P1 | 内容搜索 `content:` / `grep:` | 从「找文件」升级到「找内容」 | 3–4 天 |
 | P1 | 正则 / 时间过滤 / 排序 / 分组 | 搜索表达力 | 2–3 天 |
 | ✅ | Workspace 化重构（参考 codex-rs 架构） | 可维护性：分层 crate、依赖单向 | 已完成 |
+| ✅ | GUI 迁移到 gpui-kit（GPUI GPU 渲染） | 现代渲染栈、组件库生态 | 已完成 |
 | P2 | 文件图标与匹配高亮 | 观感与可读性 | 2–3 天 |
 | P2 | 全局热键 + 托盘 + 开机自启 | 常驻工具形态 | 2 天 |
 | P2 | 预览面板 / 多标签 / 拖放 | 交互效率 | 2–4 天 |
@@ -159,4 +160,46 @@ codex-rs 借鉴点（`D:\rust_code\codex-main\codex-rs\Cargo.toml`）：
 验证：`cargo check --workspace --all-targets` 零错误零警告；除已知的 Windows TEMP 目录
 竞争测试（code 145，pre-existing，与本次无关）外全部测试通过；release 构建成功。
 快照格式（v6）、查询语义、测试断言零变化。
+
+### 7. GUI 迁移到 gpui-kit（已完成）
+
+目标：用 GPU 渲染的 gpui 生态替换 egui/eframe，功能等价重写界面。
+
+选型（crates.io 实测版本）：
+
+- `gpui-kit =0.11.0`（longbridge/gpui-kit 伞形 crate，一个依赖带全生态）：默认 feature
+  `component`（GPUI Component 0.11 组件库）+ `assets`（内嵌 Lucide 图标），底层
+  `gpui-pre 0.3.14`（Zed GPUI 框架的发布名，lib 名 `gpui`）。
+- Windows 渲染：DirectX + DirectWrite（`gpui-pre-windows` 内含 `IDWriteFontFallback`，
+  中文经系统字体回退渲染，无需内嵌字体）；窗口/任务栏图标只能来自 exe 资源（无运行时
+  API，`WindowOptions.icon` 仅 X11），故新增 `build.rs` + `winresource` 嵌入
+  `assets/icon.ico`（脚本生成的多尺寸 BMP 条目 ICO）。
+
+实现（`crates/gui/src/lib.rs` 全量重写，~1600 行）：
+
+- **架构模式**：`application().with_assets(Assets).run` 入口；`open_window` 创建
+  `SearchApp` 实体；保留 egui 版全部功能（搜索/过滤/模糊/重建/设置面板/磁盘清理/状态栏/
+  拼音徽标/键盘导航/右键菜单/确认弹窗/窗口大小记忆）。
+- **声明式渲染**：`Render` trait + `div()` flex 布局；结果列表用 gpui 的
+  `uniform_list`（虚拟滚动，等价 egui `ScrollArea::show_rows`），行内
+  `.on_click`（`click_count>=2` 双击打开）+ `.tooltip` + `.context_menu`
+  （PopupMenuItem：打开/打开所在文件夹/复制路径）。
+- **事件模型**：动作 + 键绑定（`actions!` + `cx.bind_keys`，Ctrl+F/↑↓/PgUp PgDn/
+  Enter/Ctrl+Enter/Esc）；搜索框经 `subscribe_in` 监听 `InputEvent::Change`（增量搜索）
+  与 `PressEnter`（回车打开）。gpui 的按键分发按注册顺序取最新绑定，应用级 `escape`
+  绑定优先于 Input 内建的 Escape。
+- **异步刷新**：`cx.spawn` + `background_executor().timer(200ms)` 的 ticker 任务轮询
+  `IndexStore` 状态与清理扫描通道，仅在有变化/忙碌时 `cx.notify()` 触发重绘；service 层
+  `RepaintFn` 传 `None`（轮询模式替代回调模式，编排层仍零 GUI 依赖）。
+- **组件替换**：通知用 `window.push_notification(Notification::*)`（自动消失）替代
+  自绘 toast；确认弹窗用绝对定位 overlay div（自绘，避免 Dialog 状态实体化）；设置面板
+  沿用右侧内嵌栏（Textarea/InputState 实体）；主题用 `Theme::change(ThemeMode::Dark)`
+  + `theme.font_size = 14px`。
+- **退出模型**：`cx.on_window_closed` 窗口空则 `cx.quit()`；提权重启走
+  `window.remove_window()`。
+
+验证：`cargo check` 零警告；除已知 flaky（fast::tests、clean junk/measure、
+live_index——全部 pre-existing，fs_core/clean 本次零改动）外全部测试通过；debug 构建
++ 冒烟运行（6 s 存活无 panic）+ release 构建成功。行为差异：单行输入框聚焦时 ↑↓ 仍会
+导航结果列表（gpui 输入框不消费上下键， Everything 风格，属可用性改进）。
 
