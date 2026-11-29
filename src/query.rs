@@ -1,0 +1,950 @@
+//! Query parsing, matching and ranking.
+//!
+//! Search is a parallel full scan of the in-memory index. On a 1M-entry index a
+//! query takes a few milliseconds; no index warm-up or tokenization required.
+
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
+
+use memchr::{memchr2, memmem};
+use rayon::prelude::*;
+
+use crate::index::{Index, push_lower_aligned};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Any,
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Substr,
+    Glob,
+    Fuzzy,
+    /// 拼音首字母匹配：查询词在条目的 `pinyin_initials` 里做 substring。
+    Pinyin,
+}
+
+#[derive(Debug, Clone)]
+pub struct Term {
+    /// Lowercased pattern.
+    pub text: String,
+    pub mode: Mode,
+    /// Char-level pattern, used by glob/fuzzy matchers.
+    pub chars: Vec<char>,
+}
+
+/// 拼音首字母匹配在本次查询中的参与方式，`parse` 时自动推断，供 UI 提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinyinMode {
+    /// 不参与（无纯字母词、无 `py:` 前缀）。
+    #[default]
+    Off,
+    /// 纯 ASCII 字母词触发自动拼音加分（Substr 通道内的额外命中路径）。
+    Auto,
+    /// `py:` 前缀强制拼音匹配（该词仅走拼音，不命中原文）。
+    Forced,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub raw: String,
+    pub terms: Vec<Term>,
+    pub excludes: Vec<String>,
+    /// Lowercase extensions without the dot.
+    pub exts: Vec<String>,
+    pub kind: Kind,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    /// Lowercase path prefix, `\`-separated.
+    pub under: Option<String>,
+    pub fuzzy: bool,
+    pub limit: usize,
+    /// 拼音首字母匹配的参与方式（任一词条激活即取更高优先级：Forced > Auto）。
+    pub pinyin_mode: PinyinMode,
+}
+
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            raw: String::new(),
+            terms: Vec::new(),
+            excludes: Vec::new(),
+            exts: Vec::new(),
+            kind: Kind::Any,
+            min_size: None,
+            max_size: None,
+            under: None,
+            fuzzy: false,
+            limit: 500,
+            pinyin_mode: PinyinMode::Off,
+        }
+    }
+}
+
+impl SearchQuery {
+    /// True when the query cannot match anything meaningful (nothing typed).
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+            && self.excludes.is_empty()
+            && self.exts.is_empty()
+            && self.kind == Kind::Any
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.under.is_none()
+    }
+
+    pub fn has_text_terms(&self) -> bool {
+        !self.terms.is_empty()
+    }
+}
+
+fn lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_lower_aligned(&mut out, s);
+    out
+}
+
+fn normalize_seps(s: &str) -> String {
+    s.replace('/', "\\")
+}
+
+/// Parse a user query string.
+///
+/// Supported filters:
+/// `ext:rs,py`, `type:file`, `type:dir`, `size:>10mb`, `size:<1kb`, `size:1mb..2gb`,
+/// `in:D:\work`, `path:D:\work`, and `!term` to exclude.
+///
+/// 拼音首字母匹配：`py:xm` 前缀强制仅拼音；纯 ASCII 字母词（非 glob/模糊）
+/// 自动附加拼音首字母加分。推断结果写入 `SearchQuery::pinyin_mode`。
+pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
+    let mut q = SearchQuery {
+        raw: raw.to_string(),
+        fuzzy,
+        ..Default::default()
+    };
+
+    for raw_tok in raw.split_whitespace() {
+        let tok = raw_tok.trim_matches('"');
+        if tok.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = tok.strip_prefix('!') {
+            if !rest.is_empty() {
+                q.excludes.push(lower(&normalize_seps(rest)));
+            }
+            continue;
+        }
+
+        if let Some(v) = tok
+            .strip_prefix("ext:")
+            .or_else(|| tok.strip_prefix("EXT:"))
+        {
+            for part in v.split(',') {
+                let part = part.trim().trim_start_matches('*').trim_start_matches('.');
+                if !part.is_empty() {
+                    q.exts.push(lower(part));
+                }
+            }
+            continue;
+        }
+
+        match lower(tok).as_str() {
+            "dir:" | "type:dir" | "type:folder" | "folder:" => {
+                q.kind = Kind::Dir;
+                continue;
+            }
+            "file:" | "type:file" => {
+                q.kind = Kind::File;
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(v) = tok
+            .strip_prefix("size:")
+            .or_else(|| tok.strip_prefix("SIZE:"))
+        {
+            if let Some((min, max)) = parse_size(v) {
+                q.min_size = min;
+                q.max_size = max;
+            }
+            continue;
+        }
+
+        if let Some(v) = tok
+            .strip_prefix("in:")
+            .or_else(|| tok.strip_prefix("path:"))
+            .or_else(|| tok.strip_prefix("IN:"))
+        {
+            let v = normalize_seps(v);
+            let mut l = lower(&v);
+            // Strip a trailing separator so `in:D:\work\` works.
+            while l.ends_with('\\') && l.len() > 3 {
+                l.pop();
+            }
+            if !l.is_empty() {
+                q.under = Some(l);
+            }
+            continue;
+        }
+
+        let text = lower(&normalize_seps(tok));
+        let glob = text.contains('*') || text.contains('?');
+        // 显式前缀 `py:xm` → 强制 Pinyin 模式。
+        let (text, mode) = if let Some(rest) = text.strip_prefix("py:") {
+            (rest.to_string(), Mode::Pinyin)
+        } else if glob {
+            (text, Mode::Glob)
+        } else if fuzzy {
+            (text, Mode::Fuzzy)
+        } else {
+            // 自动拼音检测：纯 ASCII 小写字母 + 不超过 12 字符。
+            // 短 ascii-only 词非常像用户在敲拼音首字母（xm, jdzj 等），
+            // 但又不想强制：保留 Substr 作为 fallback，Pinyin 只在 term_score
+            // 里作为**额外的加分路径**。这样 "xm" 既命中拼音 "项目" 也命中
+            // 原文件名叫 "xm_photo" 的。
+            (text, Mode::Substr)
+        };
+        // 推断拼音参与方式，与 term_score 的实际匹配分支保持一致：
+        // `py:` 强制；Substr 且纯 ASCII 字母词走自动加分；Glob/Fuzzy 不参与。
+        match mode {
+            Mode::Pinyin => q.pinyin_mode = PinyinMode::Forced,
+            Mode::Substr if text.chars().all(|c| c.is_ascii_alphabetic()) => {
+                if q.pinyin_mode != PinyinMode::Forced {
+                    q.pinyin_mode = PinyinMode::Auto;
+                }
+            }
+            _ => {}
+        }
+        q.terms.push(Term {
+            chars: text.chars().collect(),
+            text,
+            mode,
+        });
+    }
+
+    q
+}
+
+fn parse_size(s: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once("..") {
+        return Some((Some(parse_size_value(a)?), Some(parse_size_value(b)?)));
+    }
+    for (op, cmp) in [(">=", 0u8), ("<=", 1), (">", 2), ("<", 3), ("=", 4)] {
+        if let Some(rest) = s.strip_prefix(op) {
+            let v = parse_size_value(rest)?;
+            return Some(match cmp {
+                0 => (Some(v), None),
+                1 => (None, Some(v)),
+                2 => (Some(v.saturating_add(1)), None),
+                3 => (None, Some(v.saturating_sub(1))),
+                _ => (Some(v), Some(v)),
+            });
+        }
+    }
+    Some((Some(parse_size_value(s)?), None))
+}
+
+fn parse_size_value(s: &str) -> Option<u64> {
+    let s = s.trim().trim_end_matches('b').trim_end_matches('B');
+    let s = s.to_ascii_lowercase();
+    let (num, mult) = if let Some(rest) = s.strip_suffix("kib").or_else(|| s.strip_suffix('k')) {
+        (rest, 1024u64)
+    } else if let Some(rest) = s.strip_suffix("mib").or_else(|| s.strip_suffix('m')) {
+        (rest, 1024 * 1024)
+    } else if let Some(rest) = s.strip_suffix("gib").or_else(|| s.strip_suffix('g')) {
+        (rest, 1024 * 1024 * 1024)
+    } else if let Some(rest) = s.strip_suffix("tib").or_else(|| s.strip_suffix('t')) {
+        (rest, 1024u64 * 1024 * 1024 * 1024)
+    } else {
+        (s.as_str(), 1)
+    };
+    let value: f64 = num.trim().parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * mult as f64) as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub idx: u32,
+    pub score: u32,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime: u32,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    pub hits: Vec<Hit>,
+    /// Total number of matching entries (may exceed `hits.len()`).
+    pub total: usize,
+    pub elapsed: Duration,
+}
+
+/// Byte length of the extension part without the dot.
+fn ext_of(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext)
+}
+
+fn is_boundary(path: &str, pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    matches!(
+        path.as_bytes()[pos - 1],
+        b'\\' | b'/' | b'_' | b'-' | b'.' | b' ' | b'(' | b'[' | b'{'
+    )
+}
+
+#[inline]
+fn fold_char(c: char) -> char {
+    c.to_ascii_lowercase()
+}
+
+/// Case-insensitive substring search on a path.
+///
+/// ASCII needles use `memchr2` + `eq_ignore_ascii_case` (SIMD fast path). For
+/// non-ASCII needles (CJK, accented text) the bytes are compared as-is: CJK has
+/// no case, so this is exact; case variants of cased non-ASCII letters in the
+/// *directory* part are not folded (file names are matched via `lower_name`).
+fn find_ci(hay: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.is_ascii() {
+        return find_ascii_ci(hay, needle_lower);
+    }
+    // Non-ASCII needle: a direct search works for pure CJK (no case), but a
+    // mixed needle such as `rust网络` must also match an original `Rust网络`.
+    if let Some(pos) = memmem::find(hay.as_bytes(), needle_lower.as_bytes()) {
+        return Some(pos);
+    }
+    // Anchor on the longest ASCII run in the needle, search it case-insensitively
+    // (SIMD), then verify the whole needle at that position.
+    let mut best: Option<(usize, &str)> = None;
+    for (start, run) in ascii_runs(needle_lower) {
+        if run.len() >= 2 && best.is_none_or(|(_, b)| b.len() < run.len()) {
+            best = Some((start, run));
+        }
+    }
+    if let Some((anchor_off, anchor)) = best {
+        let mut from = 0usize;
+        while let Some(rel) = find_ascii_ci(&hay[from..], anchor) {
+            let at = from + rel;
+            if let Some(start) = at.checked_sub(anchor_off)
+                && match_ci_at(hay, start, needle_lower)
+            {
+                return Some(start);
+            }
+            from = at + 1;
+            if from >= hay.len() {
+                break;
+            }
+        }
+        return None;
+    }
+    // No usable ASCII anchor (e.g. `中a文`): fall back to a char-position scan.
+    hay.char_indices()
+        .find(|(i, _)| match_ci_at(hay, *i, needle_lower))
+        .map(|(i, _)| i)
+}
+
+fn find_ascii_ci(hay: &str, needle_lower: &str) -> Option<usize> {
+    let hay = hay.as_bytes();
+    let needle = needle_lower.as_bytes();
+    let first = needle[0];
+    let upper = first.to_ascii_uppercase();
+    let mut start = 0usize;
+    while start + needle.len() <= hay.len() {
+        let at = start + memchr2(first, upper, &hay[start..])?;
+        if at + needle.len() > hay.len() {
+            return None;
+        }
+        if hay[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(at);
+        }
+        start = at + 1;
+    }
+    None
+}
+
+/// ASCII runs of length >= 2 with their byte offsets in `s`.
+fn ascii_runs(s: &str) -> Vec<(usize, &str)> {
+    let mut runs = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start: Option<usize> = None;
+    for (i, b) in bytes.iter().enumerate() {
+        if b.is_ascii() {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(from) = start.take()
+            && i - from >= 2
+        {
+            runs.push((from, &s[from..i]));
+        }
+    }
+    if let Some(from) = start
+        && bytes.len() - from >= 2
+    {
+        runs.push((from, &s[from..]));
+    }
+    runs
+}
+
+fn match_ci_at(hay: &str, start: usize, needle_lower: &str) -> bool {
+    let end = start + needle_lower.len();
+    if end > hay.len() || !hay.is_char_boundary(start) || !hay.is_char_boundary(end) {
+        return false;
+    }
+    hay.as_bytes()[start..end].eq_ignore_ascii_case(needle_lower.as_bytes())
+}
+
+/// Case-insensitive prefix test (`prefix_lower` is already lowercased).
+fn starts_with_ci(path: &str, prefix_lower: &str) -> bool {
+    if path.len() < prefix_lower.len() {
+        return false;
+    }
+    // Folding is byte-wise: ASCII letters match either case, non-ASCII bytes
+    // must match exactly (CJK has no case).
+    path.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
+}
+
+fn glob_match_ci(pattern: &[char], text: &str) -> bool {
+    let chars: Vec<char> = text.chars().map(fold_char).collect();
+    glob_match(pattern, &chars)
+}
+
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
+    if pattern.is_empty() {
+        return Some(0);
+    }
+    let mut iter = name.char_indices();
+    let mut prev_end: Option<usize> = None;
+    let mut start = 0usize;
+    let mut gaps = 0u32;
+    for &pc in pattern {
+        let (i, c) = loop {
+            let (i, c) = iter.next()?;
+            if fold_char(c) == pc {
+                break (i, c);
+            }
+        };
+        match prev_end {
+            Some(prev) => {
+                if i > prev {
+                    gaps += 1;
+                }
+            }
+            None => start = i,
+        }
+        prev_end = Some(i + c.len_utf8());
+    }
+    let end = prev_end.unwrap_or(start);
+    let span = (end - start) as u32;
+    let bonus = if gaps == 0 { 100 } else { 0 };
+    let started_at_boundary = is_boundary(name, start);
+    let mut score =
+        700i32 + bonus - (gaps as i32 * 6) - span as i32 + if started_at_boundary { 40 } else { 0 };
+    if name.chars().map(fold_char).eq(pattern.iter().copied()) {
+        score += 400;
+    }
+    Some(score.max(1) as u32)
+}
+
+/// 在一个条目的拼音首字母串里匹配查询词。
+///
+/// 前缀匹配得分最高（文件名的拼音首字母就是 query），子串次之。
+/// 完全不匹配返回 None。
+fn pinyin_score(pinyin: &str, needle: &str) -> Option<u32> {
+    if pinyin.is_empty() || needle.is_empty() {
+        return None;
+    }
+    if needle.len() > pinyin.len() {
+        return None;
+    }
+    if pinyin.starts_with(needle) {
+        return Some(900);
+    }
+    if let Some(pos) = memmem::find(pinyin.as_bytes(), needle.as_bytes()) {
+        Some(700 - (pos.min(100) as u32))
+    } else {
+        None
+    }
+}
+
+fn term_score(name: &str, path: &str, pinyin: &str, term: &Term) -> Option<u32> {
+    match term.mode {
+        Mode::Substr => {
+            // Prefer the (already lowercased) file name; only fall back to the
+            // path, where matching is case-insensitive on the fly.
+            let mut score: Option<u32> = None;
+            if name == term.text {
+                score = Some(1200);
+            } else if name.starts_with(&term.text) {
+                score = Some(1000);
+            } else if let Some(np) = memmem::find(name.as_bytes(), term.text.as_bytes()) {
+                score = Some(820 - (np.min(200) as u32));
+            }
+            if let Some(pos) = find_ci(path, &term.text) {
+                let mut ps = if pos == 0 { 520 } else { 420 - (pos.min(360) as u32 / 2) };
+                if is_boundary(path, pos) {
+                    ps += 40;
+                }
+                score = Some(score.map_or(ps, |s| s.max(ps)));
+            }
+            // 自动拼音匹配：查询词全是 ASCII 字母时额外尝试拼音首字母。
+            // 这个分支**只加分不否决**——就算拼音没命中，只要文件名或路径命中就通过。
+            if term.text.is_ascii()
+                && !term.text.is_empty()
+                && term.text.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                if let Some(py) = pinyin_score(pinyin, &term.text) {
+                    score = Some(score.map_or(py, |s| s.max(py)));
+                }
+            }
+            score
+        }
+        Mode::Glob => {
+            if glob_match_ci(&term.chars, name) {
+                return Some(1000);
+            }
+            if path
+                .split('\\')
+                .any(|comp| glob_match_ci(&term.chars, comp))
+            {
+                return Some(650);
+            }
+            glob_match_ci(&term.chars, path).then_some(400)
+        }
+        Mode::Fuzzy => fuzzy_score(name, &term.chars)
+            .or_else(|| fuzzy_score(path, &term.chars).map(|s| s.saturating_sub(250))),
+        Mode::Pinyin => {
+            // 显式 py: 前缀：只走拼音匹配，不做文件名 substring。
+            pinyin_score(pinyin, &term.text)
+        }
+    }
+}
+
+#[inline]
+fn matches_common(index: &Index, i: usize, q: &SearchQuery, name: &str, path: &str) -> bool {
+    let e = index.entry(i);
+    match q.kind {
+        Kind::Any => {}
+        Kind::File if e.is_dir() => return false,
+        Kind::Dir if !e.is_dir() => return false,
+        _ => {}
+    }
+    if !q.exts.is_empty() {
+        if e.is_dir() {
+            return false;
+        }
+        let Some(ext) = ext_of(name) else {
+            return false;
+        };
+        if !q.exts.iter().any(|want| ext.eq_ignore_ascii_case(want)) {
+            return false;
+        }
+    }
+    if let Some(min) = q.min_size
+        && e.size < min
+    {
+        return false;
+    }
+    if let Some(max) = q.max_size
+        && e.size > max
+    {
+        return false;
+    }
+    if let Some(under) = &q.under {
+        if !starts_with_ci(path, under) {
+            return false;
+        }
+        if path.len() > under.len()
+            && !under.ends_with('\\')
+            && path.as_bytes()[under.len()] != b'\\'
+        {
+            return false;
+        }
+    }
+    if !q.excludes.is_empty()
+        && q.excludes
+            .iter()
+            .any(|ex| find_ci(path, ex).is_some() || name.contains(ex.as_str()))
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn match_score(index: &Index, i: usize, q: &SearchQuery) -> Option<u32> {
+    let name = index.lower_name(i);
+    let path = index.path(i);
+    if !matches_common(index, i, q, name, path) {
+        return None;
+    }
+    if q.terms.is_empty() {
+        return Some(0);
+    }
+    let pinyin = index.pinyin(i);
+    let mut total = 0u32;
+    for (n, term) in q.terms.iter().enumerate() {
+        let s = term_score(name, path, pinyin, term)?;
+        total += if n + 1 == q.terms.len() { s * 2 } else { s };
+    }
+    // Prefer shallower paths and files over directories as a tie breaker.
+    let depth = path.bytes().filter(|&b| b == b'\\').count() as u32;
+    total = total.saturating_sub(depth * 2);
+    Some(total)
+}
+
+/// Run a query. Results are ranked by filename relevance, then by depth/length.
+pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
+    let started = Instant::now();
+    let mut outcome = SearchOutcome::default();
+    if q.is_empty() || index.is_empty() {
+        outcome.elapsed = started.elapsed();
+        return outcome;
+    }
+
+    let limit = q.limit.clamp(1, 5000);
+    let total = AtomicUsize::new(0);
+    const CHUNK: usize = 8192;
+
+    let mut candidates: Vec<(u32, u32)> = index
+        .entries
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let mut local: Vec<(u32, u32)> = Vec::new();
+            let mut matches = 0usize;
+            for (offset, e) in chunk.iter().enumerate() {
+                if e.is_deleted() {
+                    continue;
+                }
+                let i = chunk_idx * CHUNK + offset;
+                if let Some(score) = match_score(index, i, q) {
+                    matches += 1;
+                    local.push((score, i as u32));
+                }
+            }
+            total.fetch_add(matches, AtomicOrdering::Relaxed);
+            if local.len() > limit {
+                local.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
+                local.truncate(limit);
+            }
+            local
+        })
+        .reduce(Vec::new, |mut acc, mut v| {
+            acc.append(&mut v);
+            acc
+        });
+
+    outcome.total = total.load(AtomicOrdering::Relaxed);
+
+    candidates.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                let (na, nb) = (
+                    index.lower_name(a.1 as usize),
+                    index.lower_name(b.1 as usize),
+                );
+                na.len().cmp(&nb.len())
+            })
+            .then_with(|| {
+                index
+                    .entry(a.1 as usize)
+                    .is_dir()
+                    .cmp(&index.entry(b.1 as usize).is_dir())
+            })
+            .then_with(|| {
+                index
+                    .entry(a.1 as usize)
+                    .path_len
+                    .cmp(&index.entry(b.1 as usize).path_len)
+            })
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    candidates.truncate(limit);
+
+    outcome.hits = candidates
+        .into_iter()
+        .map(|(score, idx)| {
+            let i = idx as usize;
+            let e = *index.entry(i);
+            Hit {
+                idx,
+                score,
+                path: index.path(i).to_string(),
+                name: index.name(i).to_string(),
+                size: e.size,
+                mtime: e.mtime,
+                is_dir: e.is_dir(),
+            }
+        })
+        .collect();
+    outcome.elapsed = started.elapsed();
+    outcome
+}
+
+/// Byte range of the best literal match of the query inside `text` (for highlighting).
+pub fn highlight_range(text: &str, q: &SearchQuery) -> Option<std::ops::Range<usize>> {
+    let lower_text = lower(text);
+    let mut best: Option<(usize, usize)> = None;
+    for term in &q.terms {
+        if term.mode != Mode::Substr || term.text.is_empty() {
+            continue;
+        }
+        if let Some(pos) = memmem::find(lower_text.as_bytes(), term.text.as_bytes()) {
+            let end = pos + term.text.len();
+            if best.map(|(s, e)| e - s < end - pos).unwrap_or(true) {
+                best = Some((pos, end));
+            }
+        }
+    }
+    best.map(|(s, e)| s..e)
+}
+
+/// Ordering helper for external rankings (higher score first).
+pub fn cmp_hits(a: &Hit, b: &Hit) -> Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| a.name.len().cmp(&b.name.len()))
+        .then_with(|| a.path.len().cmp(&b.path.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{FLAG_DIR, Index};
+
+    fn sample() -> Index {
+        let mut i = Index::new();
+        i.insert("C:\\Users\\Jin\\Documents\\report.docx", 5000, 100, 0);
+        i.insert("C:\\Users\\Jin\\Documents\\notes.txt", 100, 100, 0);
+        i.insert("C:\\Users\\Jin\\Pictures", 0, 100, FLAG_DIR);
+        i.insert("D:\\Games\\report.bin", 20_000_000, 100, 0);
+        i.insert("D:\\code\\rust\\main.rs", 900, 100, 0);
+        i.rebuild_lookup();
+        i
+    }
+
+    fn run(raw: &str, fuzzy: bool) -> SearchOutcome {
+        let index = sample();
+        let q = parse(raw, fuzzy);
+        search(&index, &q)
+    }
+
+    #[test]
+    fn parses_filters() {
+        let q = parse("ext:rs,py size:>1mb in:D:/code type:file report", true);
+        assert_eq!(q.exts, vec!["rs", "py"]);
+        assert_eq!(q.min_size, Some(1024 * 1024 + 1));
+        assert_eq!(q.under.as_deref(), Some("d:\\code"));
+        assert_eq!(q.kind, Kind::File);
+        assert!(q.fuzzy);
+        assert_eq!(q.terms.len(), 1);
+    }
+
+    #[test]
+    fn size_parsing() {
+        assert_eq!(
+            parse_size(">10mb"),
+            Some((Some(10 * 1024 * 1024 + 1), None))
+        );
+        assert_eq!(parse_size("<2k"), Some((None, Some(2047))));
+        assert_eq!(
+            parse_size("1kb..2mb"),
+            Some((Some(1024), Some(2 * 1024 * 1024)))
+        );
+        assert_eq!(parse_size("garbage"), None);
+    }
+
+    #[test]
+    fn finds_by_name() {
+        let out = run("report", false);
+        assert_eq!(out.total, 2);
+        assert!(out.hits.iter().any(|h| h.name == "report.docx"));
+        assert!(out.hits.iter().any(|h| h.name == "report.bin"));
+    }
+
+    #[test]
+    fn filters_by_ext_and_kind() {
+        let out = run("ext:rs main", false);
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "main.rs");
+
+        let out = run("pictures type:dir", false);
+        assert_eq!(out.total, 1);
+        assert!(out.hits[0].is_dir);
+    }
+
+    #[test]
+    fn matches_path_components() {
+        let out = run("jin notes", false);
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "notes.txt");
+    }
+
+    #[test]
+    fn glob_and_fuzzy() {
+        let out = run("*.rs", false);
+        assert_eq!(out.total, 1);
+
+        let out = run("rprt", true);
+        assert!(out.hits.iter().any(|h| h.name == "report.docx"));
+    }
+
+    #[test]
+    fn pinyin_mode_detection() {
+        // `py:` 前缀 → 强制。
+        assert_eq!(parse("py:jdzj", false).pinyin_mode, PinyinMode::Forced);
+        // 纯 ASCII 字母词 → 自动加分。
+        assert_eq!(parse("jdzj", false).pinyin_mode, PinyinMode::Auto);
+        // 中文词 → 不参与。
+        assert_eq!(parse("报告", false).pinyin_mode, PinyinMode::Off);
+        // 含数字/符号 → 不参与。
+        assert_eq!(parse("xm2", false).pinyin_mode, PinyinMode::Off);
+        assert_eq!(parse("foo-bar", false).pinyin_mode, PinyinMode::Off);
+        // Glob 与模糊模式不走拼音自动通道。
+        assert_eq!(parse("*.rs", false).pinyin_mode, PinyinMode::Off);
+        assert_eq!(parse("rprt", true).pinyin_mode, PinyinMode::Off);
+        // 过滤器 token 不触发。
+        assert_eq!(parse("ext:pdf size:>1mb", false).pinyin_mode, PinyinMode::Off);
+        // 强制优先于自动，与词条顺序无关。
+        assert_eq!(parse("xm py:jdzj", false).pinyin_mode, PinyinMode::Forced);
+        assert_eq!(parse("py:jdzj xm", false).pinyin_mode, PinyinMode::Forced);
+    }
+
+    #[test]
+    fn excludes_work() {
+        let out = run("report !docx", false);
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "report.bin");
+    }
+
+    #[test]
+    fn path_matching_is_case_insensitive() {
+        let out = run("USERS", false);
+        assert_eq!(out.total, 3);
+
+        let out = run(r"in:C:\Users\Jin", false);
+        assert_eq!(out.total, 3);
+
+        let out = run("DOCUMENTS", false);
+        assert_eq!(out.total, 2);
+    }
+
+    #[test]
+    fn matches_cjk_paths() {
+        let mut index = Index::new();
+        index.insert(r"D:\项目\报告\季度总结.docx", 100, 1, 0);
+        index.insert(r"D:\项目\readme.md", 50, 1, 0);
+        index.rebuild_lookup();
+
+        let out = search(&index, &parse("项目", false));
+        assert_eq!(out.total, 2);
+        let out = search(&index, &parse("季度", false));
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "季度总结.docx");
+        let out = search(&index, &parse(r"in:D:\项目", false));
+        assert_eq!(out.total, 2);
+    }
+
+    #[test]
+    fn matches_mixed_ascii_and_cjk() {
+        let mut index = Index::new();
+        index.insert(r"D:\rust_code\Rust网络流量处理\说明.md", 10, 1, 0);
+        index.rebuild_lookup();
+        assert_eq!(search(&index, &parse("rust网络", false)).total, 1);
+        assert_eq!(search(&index, &parse("RUST网络流量", false)).total, 1);
+        assert_eq!(search(&index, &parse("说明", false)).total, 1);
+        assert_eq!(search(&index, &parse("rust网络 不存在", false)).total, 0);
+    }
+
+    #[test]
+    fn pinyin_first_letter_auto_detect() {
+        let mut index = Index::new();
+        index.insert(r"D:\项目\报告.docx", 100, 1, 0);      // pinyin: bgdocx / xmbgdocx
+        index.insert(r"D:\项目\季度总结.docx", 100, 1, 0); // pinyin: jdzjdocx
+        index.insert(r"D:\readme.md", 100, 1, 0);          // pinyin: readmemd
+        index.rebuild_lookup();
+
+        // 显式 py: 前缀
+        let out = search(&index, &parse("py:bg", false));
+        assert_eq!(out.total, 1, "py:bg 应该只命中 报告.docx");
+        assert_eq!(out.hits[0].name, "报告.docx");
+
+        // 自动拼音：输入 "jdzj"（纯 ASCII 字母），自动触发拼音匹配
+        let out = search(&index, &parse("jdzj", false));
+        assert_eq!(out.total, 1, "jdzj 应该命中 季度总结.docx");
+        assert_eq!(out.hits[0].name, "季度总结.docx");
+
+        // 拼音子串也能命中
+        let out = search(&index, &parse("zj", false));
+        assert!(out.total >= 1, "zj 应该能命中 季度总结.docx");
+        assert!(out.hits.iter().any(|h| h.name == "季度总结.docx"));
+    }
+
+    #[test]
+    fn pinyin_and_substr_coexist() {
+        let mut index = Index::new();
+        // 文件名含 "xm" → substr 命中
+        index.insert(r"D:\xm_photo.jpg", 10, 1, 0);
+        // 文件名拼音首字母含 "xm"（熊猫 = xm） → 拼音命中
+        index.insert(r"D:\熊猫报告.docx", 10, 1, 0);
+        index.rebuild_lookup();
+
+        // "xm" 应该同时命中两者
+        let out = search(&index, &parse("xm", false));
+        assert_eq!(out.total, 2, "xm 应该同时命中文件名含 xm 和拼音含 xm 的");
+    }
+
+    #[test]
+    fn empty_query_returns_nothing() {
+        let out = run("", false);
+        assert!(out.hits.is_empty());
+        assert_eq!(out.total, 0);
+    }
+}

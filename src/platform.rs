@@ -1,0 +1,159 @@
+//! Windows shell integration: fixed-drive discovery, "open with default app",
+//! and "reveal in Explorer".
+
+use std::path::PathBuf;
+
+#[cfg(windows)]
+mod win {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn fixed_drives() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let w = wide(&root);
+            let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
+            if kind == DRIVE_FIXED {
+                out.push(PathBuf::from(root));
+            }
+        }
+        out
+    }
+
+    pub fn open_path(path: &str) -> Result<(), String> {
+        let op = wide("open");
+        let file = wide(path);
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecute failed (code {})", ret as isize))
+        }
+    }
+
+    pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ask UAC to start this executable again with administrator rights.
+    pub fn relaunch_elevated() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let op = wide("runas");
+        let file = wide(&exe.to_string_lossy());
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("提权启动失败 (code {})", ret as isize))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    use std::path::PathBuf;
+
+    pub fn fixed_drives() -> Vec<PathBuf> {
+        vec![PathBuf::from("/")]
+    }
+
+    pub fn open_path(_path: &str) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+
+    pub fn reveal_in_explorer(_path: &str) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+
+    pub fn relaunch_elevated() -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+}
+
+pub fn fixed_drives() -> Vec<PathBuf> {
+    win::fixed_drives()
+}
+
+/// Open a file with the user's default application.
+pub fn open_path(path: &str) -> Result<(), String> {
+    win::open_path(path)
+}
+
+/// Show the file selected in Windows Explorer.
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    win::reveal_in_explorer(path)
+}
+
+/// Restart the app elevated (UAC prompt) to enable MFT indexing.
+pub fn relaunch_elevated() -> Result<(), String> {
+    win::relaunch_elevated()
+}
+
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        // A token with a linked (elevation) token means the process is running as admin.
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut size = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut _ as *mut _,
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
