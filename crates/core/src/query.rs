@@ -5,12 +5,14 @@
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use memchr::{memchr2, memmem};
 use rayon::prelude::*;
+use regex::{Regex, RegexBuilder};
 
 use crate::index::{Index, push_lower_aligned};
+use fs_util as util;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
@@ -27,6 +29,8 @@ pub enum Mode {
     Fuzzy,
     /// 拼音首字母匹配：查询词在条目的 `pinyin_initials` 里做 substring。
     Pinyin,
+    /// 正则匹配（`re:` 前缀），编译为大小写不敏感的 `regex::Regex`。
+    Regex,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +40,8 @@ pub struct Term {
     pub mode: Mode,
     /// Char-level pattern, used by glob/fuzzy matchers.
     pub chars: Vec<char>,
+    /// 编译好的正则（大小写不敏感），仅 `Mode::Regex` 有值。
+    pub regex: Option<Regex>,
 }
 
 /// 拼音首字母匹配在本次查询中的参与方式，`parse` 时自动推断，供 UI 提示。
@@ -48,6 +54,23 @@ pub enum PinyinMode {
     Auto,
     /// `py:` 前缀强制拼音匹配（该词仅走拼音，不命中原文）。
     Forced,
+}
+
+/// 结果排序键。自然方向：score/size/mtime 降序、name 升序，`-` 前缀反向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Score,
+    Name,
+    Size,
+    Mtime,
+}
+
+/// 结果排序方式。默认 `Score` + 不反向 = 原有「按相关度」行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortSpec {
+    pub key: SortKey,
+    pub reverse: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +87,13 @@ pub struct SearchQuery {
     pub under: Option<String>,
     /// 内容搜索词（`content:` / `grep:` 前缀），小写；多个词之间 AND。
     pub content: Vec<String>,
+    /// 修改时间过滤（`mtime:` 前缀），Unix 秒，含端点。
+    pub min_mtime: Option<u32>,
+    pub max_mtime: Option<u32>,
+    /// 结果排序方式（默认按相关度分数）。
+    pub sort: SortSpec,
+    /// 编译失败被丢弃的 `re:` 模式（模式 + 错误信息），供 UI 提示。
+    pub regex_errors: Vec<String>,
     pub fuzzy: bool,
     pub limit: usize,
     /// 拼音首字母匹配的参与方式（任一词条激活即取更高优先级：Forced > Auto）。
@@ -82,6 +112,10 @@ impl Default for SearchQuery {
             max_size: None,
             under: None,
             content: Vec::new(),
+            min_mtime: None,
+            max_mtime: None,
+            sort: SortSpec::default(),
+            regex_errors: Vec::new(),
             fuzzy: false,
             limit: 500,
             pinyin_mode: PinyinMode::Off,
@@ -98,6 +132,9 @@ impl SearchQuery {
             && self.kind == Kind::Any
             && self.min_size.is_none()
             && self.max_size.is_none()
+            && self.min_mtime.is_none()
+            && self.max_mtime.is_none()
+            && self.sort == SortSpec::default()
             && self.under.is_none()
             && self.content.is_empty()
     }
@@ -126,7 +163,12 @@ fn normalize_seps(s: &str) -> String {
 ///
 /// Supported filters:
 /// `ext:rs,py`, `type:file`, `type:dir`, `size:>10mb`, `size:<1kb`, `size:1mb..2gb`,
-/// `in:D:\work`, `path:D:\work`, and `!term` to exclude.
+/// `mtime:>7d`, `mtime:<2024-01-01`, `mtime:2024-01..2024-06`, `mtime:today`,
+/// `in:D:\work`, `path:D:\work`, `content:词` / `grep:词`, and `!term` to exclude.
+///
+/// 词条通道：`re:pattern`（大小写不敏感正则，编译失败丢弃并记入 `regex_errors`）、
+/// `*.rs` glob、`py:xm` 强制拼音，其余为子串/模糊。
+/// 排序：`sort:score|name|size|mtime`，`-` 前缀反向（如 `sort:-mtime`）。
 ///
 /// 拼音首字母匹配：`py:xm` 前缀强制仅拼音；纯 ASCII 字母词（非 glob/模糊）
 /// 自动附加拼音首字母加分。推断结果写入 `SearchQuery::pinyin_mode`。
@@ -195,6 +237,39 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
             continue;
         }
 
+        // 时间过滤：`mtime:>7d` / `mtime:<2024-01-01` / `mtime:2024-01..2024-06`。
+        if let Some(v) = low.strip_prefix("mtime:") {
+            if let Some((min, max)) = parse_mtime(v) {
+                q.min_mtime = min;
+                q.max_mtime = max;
+            }
+            continue;
+        }
+
+        // 结果排序：`sort:name` / `sort:-mtime`。非法值忽略。
+        if let Some(v) = low.strip_prefix("sort:") {
+            if let Some(spec) = parse_sort(v) {
+                q.sort = spec;
+            }
+            continue;
+        }
+
+        // 正则匹配：`re:模式`。前缀大小写均可，模式保留原始大小写（编译统一
+        // 大小写不敏感）；编译失败时丢弃该词并记录，供 UI 提示。
+        if low.starts_with("re:") {
+            let pattern = &tok[3..];
+            match RegexBuilder::new(pattern).case_insensitive(true).build() {
+                Ok(re) => q.terms.push(Term {
+                    text: pattern.to_string(),
+                    mode: Mode::Regex,
+                    chars: Vec::new(),
+                    regex: Some(re),
+                }),
+                Err(err) => q.regex_errors.push(format!("{pattern}: {err}")),
+            }
+            continue;
+        }
+
         if let Some(v) = tok
             .strip_prefix("in:")
             .or_else(|| tok.strip_prefix("path:"))
@@ -244,6 +319,7 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
             chars: text.chars().collect(),
             text,
             mode,
+            regex: None,
         });
     }
 
@@ -289,6 +365,152 @@ fn parse_size_value(s: &str) -> Option<u64> {
         return None;
     }
     Some((value * mult as f64) as u64)
+}
+
+/// `mtime:` 值解析 → (下界, 上界) Unix 秒，含端点。语法对齐 `size:`：
+///
+/// - `>7d` 最近 7 天内（晚于 7 天前），`<2024-01-01` 早于该日，`>=`/`<=` 含端点；
+/// - `2024-01..2024-06` 区间，终止端整个时段（整月/整日）含入；
+/// - `=2024-06-01` 整个命名时段（当天/当月/当年）；
+/// - 裸值 = 自该时刻起（含）。
+///
+/// 相对单位 `d`/`h`/`w`/`mo`(30 天)/`y`(365 天)，支持小数（`1.5w`）；
+/// 绝对日期 `YYYY[-MM[-DD]]`（`/` 分隔亦可），本地时区；`today` = 今天零点起。
+fn parse_mtime(s: &str) -> Option<(Option<u32>, Option<u32>)> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = parse_time_point(a.trim()).map(|(start, _)| start)?;
+        let hi = parse_time_point(b.trim()).map(|(_, end)| end.saturating_sub(1))?;
+        return Some((Some(lo), Some(hi)));
+    }
+    for (op, cmp) in [(">=", 0u8), ("<=", 1), (">", 2), ("<", 3), ("=", 4)] {
+        if let Some(rest) = s.strip_prefix(op) {
+            let (start, end) = parse_time_point(rest.trim())?;
+            return Some(match cmp {
+                0 => (Some(start), None),
+                1 => (None, Some(end.saturating_sub(1))),
+                2 => (Some(start.saturating_add(1)), None),
+                3 => (None, Some(start.saturating_sub(1))),
+                // `=`：整个命名时段（当天/当月/当年）。
+                _ => (Some(start), Some(end.saturating_sub(1))),
+            });
+        }
+    }
+    // 裸值：自该时刻起（含）。
+    parse_time_point(s).map(|(start, _)| (Some(start), None))
+}
+
+/// 把一个时间值解析为 `[start, end_exclusive)`（Unix 秒，本地时区）。
+/// 相对时间与 `today` 只作为时间点参与比较（区间宽度 1 秒，供 `<=` 含端点）。
+fn parse_time_point(s: &str) -> Option<(u32, u32)> {
+    let now = now_unix_secs() as i64;
+    if s.eq_ignore_ascii_case("today") {
+        let off = util::local_offset_secs();
+        let start = ((now + off).div_euclid(86_400) * 86_400 - off) as u32;
+        return Some((start, start.saturating_add(86_400)));
+    }
+    try_relative_point(s, now).or_else(|| parse_date_span(s))
+}
+
+/// 相对时间：数字 + 单位（`d`/`h`/`w`/`mo`/`y`）。
+fn try_relative_point(s: &str, now: i64) -> Option<(u32, u32)> {
+    let low = s.to_ascii_lowercase();
+    let (num, unit) = if let Some(rest) = low.strip_suffix("mo") {
+        (rest, 30 * 86_400u64)
+    } else if let Some(rest) = low.strip_suffix('d') {
+        (rest, 86_400)
+    } else if let Some(rest) = low.strip_suffix('h') {
+        (rest, 3_600)
+    } else if let Some(rest) = low.strip_suffix('w') {
+        (rest, 7 * 86_400)
+    } else if let Some(rest) = low.strip_suffix('y') {
+        (rest, 365 * 86_400)
+    } else {
+        return None;
+    };
+    let value: f64 = num.trim().parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let delta = (value * unit as f64) as i64;
+    let point = (now.saturating_sub(delta)).max(0) as u32;
+    Some((point, point.saturating_add(1)))
+}
+
+/// 绝对日期 `YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY-MM` / `YYYY`，返回该粒度时段。
+/// 日粒度固定按 86400 s（忽略夏令时的 23/25 小时日）；日校验放宽到 1..=31，
+/// 越界日期（如 2 月 30 日）会落到相邻月份，用于过滤无碍。
+fn parse_date_span(s: &str) -> Option<(u32, u32)> {
+    let s = s.replace('/', "-");
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let year: i64 = parts[0].parse().ok()?;
+    if !(1970..=2100).contains(&year) {
+        return None;
+    }
+    let month = match parts.get(1) {
+        Some(m) => {
+            let m: u32 = m.trim().parse().ok()?;
+            if !(1..=12).contains(&m) {
+                return None;
+            }
+            m
+        }
+        None => 1,
+    };
+    let day = match parts.get(2) {
+        Some(d) => {
+            let d: u32 = d.trim().parse().ok()?;
+            if !(1..=31).contains(&d) {
+                return None;
+            }
+            d
+        }
+        None => 1,
+    };
+    let off = util::local_offset_secs();
+    let start_days = util::days_from_civil(year, month, day);
+    let end_days = match parts.len() {
+        3 => start_days + 1,
+        2 => {
+            let (ny, nm) = if month == 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            util::days_from_civil(ny, nm, 1)
+        }
+        _ => util::days_from_civil(year + 1, 1, 1),
+    };
+    let start = (start_days * 86_400 - off) as u32;
+    let end = (end_days * 86_400 - off) as u32;
+    (end > start).then_some((start, end))
+}
+
+/// `sort:` 值解析：可选 `-` 前缀反向 + 键名（score/name/size/mtime）。
+pub fn parse_sort(s: &str) -> Option<SortSpec> {
+    let s = s.trim();
+    let (reverse, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let key = match s {
+        "score" => SortKey::Score,
+        "name" => SortKey::Name,
+        "size" => SortKey::Size,
+        "mtime" => SortKey::Mtime,
+        _ => return None,
+    };
+    Some(SortSpec { key, reverse })
+}
+
+fn now_unix_secs() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
 }
 
 /// 内容命中的行预览（仅 `content:` / `grep:` 查询有值）。
@@ -600,6 +822,19 @@ fn term_score(name: &str, path: &str, pinyin: &str, term: &Term) -> Option<u32> 
             // 显式 py: 前缀：只走拼音匹配，不做文件名 substring。
             pinyin_score(pinyin, &term.text)
         }
+        Mode::Regex => {
+            // 与 Glob 通道同构：文件名 > 路径组件 > 全路径。
+            let Some(re) = term.regex.as_ref() else {
+                return None;
+            };
+            if re.is_match(name) {
+                return Some(1000);
+            }
+            if path.split('\\').any(|comp| re.is_match(comp)) {
+                return Some(650);
+            }
+            re.is_match(path).then_some(400)
+        }
     }
 }
 
@@ -630,6 +865,16 @@ fn matches_common(index: &Index, i: usize, q: &SearchQuery, name: &str, path: &s
     }
     if let Some(max) = q.max_size
         && e.size > max
+    {
+        return false;
+    }
+    if let Some(min) = q.min_mtime
+        && e.mtime < min
+    {
+        return false;
+    }
+    if let Some(max) = q.max_mtime
+        && e.mtime > max
     {
         return false;
     }
@@ -696,6 +941,12 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
     let total = AtomicUsize::new(0);
     const CHUNK: usize = 8192;
 
+    // 主排序键（score/name/size/mtime）+ rank_order 兜底。Top-N 选择可分解：
+    // 每块按同一比较器先取前 N，合并后再排序，与全局 Top-N 一致。
+    let cmp = |a: &(u32, u32), b: &(u32, u32)| {
+        sort_order(index, a, b, q.sort).then_with(|| rank_order(index, a, b))
+    };
+
     let mut candidates: Vec<(u32, u32)> = index
         .entries
         .par_chunks(CHUNK)
@@ -715,7 +966,7 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
             }
             total.fetch_add(matches, AtomicOrdering::Relaxed);
             if local.len() > limit {
-                local.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
+                local.select_nth_unstable_by(limit, &cmp);
                 local.truncate(limit);
             }
             local
@@ -727,7 +978,7 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
 
     outcome.total = total.load(AtomicOrdering::Relaxed);
 
-    candidates.sort_unstable_by(|a, b| rank_order(index, a, b));
+    candidates.sort_unstable_by(&cmp);
     candidates.truncate(limit);
 
     outcome.hits = candidates
@@ -804,6 +1055,31 @@ fn rank_order(index: &Index, a: &(u32, u32), b: &(u32, u32)) -> Ordering {
         .then_with(|| a.1.cmp(&b.1))
 }
 
+/// 主排序键比较（`sort:` token / GUI 按钮 / CLI `--sort`），自然方向：
+/// score/size/mtime 降序、name 升序；`reverse` 整体反向。键相同时由调用方
+/// 链接 `rank_order` 兜底。
+fn sort_order(index: &Index, a: &(u32, u32), b: &(u32, u32), spec: SortSpec) -> Ordering {
+    let ord = match spec.key {
+        SortKey::Score => b.0.cmp(&a.0),
+        SortKey::Name => index
+            .lower_name(a.1 as usize)
+            .cmp(index.lower_name(b.1 as usize)),
+        SortKey::Size => index
+            .entry(b.1 as usize)
+            .size
+            .cmp(&index.entry(a.1 as usize).size),
+        SortKey::Mtime => index
+            .entry(b.1 as usize)
+            .mtime
+            .cmp(&index.entry(a.1 as usize).mtime),
+    };
+    if spec.reverse {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
 /// 内容搜索的中间候选：元数据阶段完成筛选与打分后，携带所有权数据退出
 /// 索引读锁（文件 I/O 阶段不再持有锁）。
 #[derive(Debug, Clone)]
@@ -847,7 +1123,12 @@ pub fn metadata_pass(index: &Index, q: &SearchQuery) -> Vec<ScoredCandidate> {
             acc
         });
 
-    if q.terms.is_empty() {
+    if q.sort != SortSpec::default() {
+        // 显式排序请求优先于预算启发式（内容阶段保持候选顺序，即用户要求的顺序）。
+        candidates.sort_unstable_by(|a, b| {
+            sort_order(index, a, b, q.sort).then_with(|| rank_order(index, a, b))
+        });
+    } else if q.terms.is_empty() {
         candidates.sort_unstable_by_key(|&(_, i)| index.entry(i as usize).size);
     } else {
         candidates.sort_unstable_by(|a, b| rank_order(index, a, b));
@@ -1179,5 +1460,147 @@ mod tests {
         assert_eq!(out.total, 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn regex_matching() {
+        let mut index = Index::new();
+        index.insert(r"D:\docs\report_2024.txt", 10, 1, 0);
+        index.insert(r"D:\docs\report.txt", 10, 1, 0);
+        index.insert(r"D:\docs\main_2024.rs", 10, 1, 0);
+        index.rebuild_lookup();
+
+        let out = search(&index, &parse(r"re:report_\d{4}\.txt", false));
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "report_2024.txt");
+
+        // 大小写不敏感；`^docs$` 经路径组件命中（文件名不含 docs）。
+        let out = search(&index, &parse(r"re:^docs$", false));
+        assert_eq!(out.total, 3);
+        let out = search(&index, &parse(r"re:REPORT_\d+", false));
+        assert_eq!(out.total, 1);
+
+        // 与其他过滤器组合（AND 语义）。
+        let out = search(&index, &parse(r"re:\d{4} ext:rs", false));
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "main_2024.rs");
+
+        // 无效正则：词条丢弃并记录错误，查询整体为空。
+        let q = parse("re:([bad", false);
+        assert!(q.terms.is_empty());
+        assert_eq!(q.regex_errors.len(), 1);
+        assert!(q.is_empty());
+        assert_eq!(search(&index, &q).total, 0);
+    }
+
+    #[test]
+    fn mtime_parsing() {
+        let now = now_unix_secs() as i64;
+        let day = 86_400i64;
+        let local = |days: i64| (days * 86_400 - util::local_offset_secs()) as u32;
+
+        // 相对单位：`>7d` = 严格晚于 7 天前。
+        let (min, max) = parse_mtime(">7d").unwrap();
+        assert_eq!(min, Some((now - 7 * day + 1) as u32));
+        assert_eq!(max, None);
+        // `<=` 含整个命名时段的端点；相对值区间宽度 1 s。
+        let (_, max) = parse_mtime("<=12h").unwrap();
+        assert_eq!(max, Some((now - 12 * 3600) as u32));
+        // 区间含端点。
+        let (min, max) = parse_mtime("15d..5d").unwrap();
+        assert_eq!(min, Some((now - 15 * day) as u32));
+        assert_eq!(max, Some((now - 5 * day) as u32));
+        // 月粒度区间包含整个终止月。
+        let (min, max) = parse_mtime("2024-01..2024-06").unwrap();
+        assert_eq!(min, Some(local(util::days_from_civil(2024, 1, 1))));
+        assert_eq!(max, Some(local(util::days_from_civil(2024, 7, 1)) - 1));
+        // `=` 整个命名日。
+        let (min, max) = parse_mtime("=2024-06-01").unwrap();
+        assert_eq!(min, Some(local(util::days_from_civil(2024, 6, 1))));
+        assert_eq!(max, Some(local(util::days_from_civil(2024, 6, 2)) - 1));
+        // `/` 分隔与年粒度。
+        let (min, max) = parse_mtime("2023/03/05..2024").unwrap();
+        assert_eq!(min, Some(local(util::days_from_civil(2023, 3, 5))));
+        assert_eq!(max, Some(local(util::days_from_civil(2025, 1, 1)) - 1));
+        // 非法输入。
+        assert!(parse_mtime("abc").is_none());
+        assert!(parse_time_point("d").is_none());
+        assert!(parse_time_point("2024-13-01").is_none());
+        assert!(parse("mtime:garbage", false).min_mtime.is_none());
+        assert!(parse("mtime:garbage", false).max_mtime.is_none());
+    }
+
+    #[test]
+    fn mtime_filtering() {
+        let now = now_unix_secs();
+        let day = 86_400u32;
+        let mut index = Index::new();
+        index.insert(r"D:\fresh.txt", 10, now - 2 * day, 0); // 2 天前
+        index.insert(r"D:\week.txt", 10, now - 6 * day, 0); // 6 天前
+        index.insert(r"D:\old.txt", 10, now - 20 * day, 0); // 20 天前
+        index.insert(r"D:\ancient.txt", 10, now - 800 * day, 0); // ~2015
+        index.rebuild_lookup();
+
+        let out = search(&index, &parse("mtime:>7d", false));
+        assert_eq!(out.total, 2); // fresh + week
+        let out = search(&index, &parse("mtime:<7d", false));
+        assert_eq!(out.total, 2); // old + ancient
+        let out = search(&index, &parse("mtime:25d..3d", false));
+        assert_eq!(out.total, 2); // week + old
+        let out = search(&index, &parse("mtime:today", false));
+        assert_eq!(out.total, 0);
+        let out = search(&index, &parse("mtime:>2010-01-01", false));
+        assert_eq!(out.total, 4);
+        // 与名称词组合。
+        let out = search(&index, &parse("fresh mtime:>7d", false));
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "fresh.txt");
+    }
+
+    #[test]
+    fn sort_orders() {
+        let mut index = Index::new();
+        index.insert(r"D:\bbb.txt", 300, 500, 0);
+        index.insert(r"D:\aaa.txt", 100, 900, 0);
+        index.insert(r"D:\ccc.txt", 200, 700, 0);
+        index.rebuild_lookup();
+        fn names(out: &SearchOutcome) -> Vec<&str> {
+            out.hits.iter().map(|h| h.name.as_str()).collect()
+        }
+
+        // 仅排序（无词条）也能列出全部；name 升序。
+        let out = search(&index, &parse("sort:name", false));
+        assert_eq!(names(&out), ["aaa.txt", "bbb.txt", "ccc.txt"]);
+        // `-` 反向。
+        let out = search(&index, &parse("sort:-name", false));
+        assert_eq!(names(&out), ["ccc.txt", "bbb.txt", "aaa.txt"]);
+        // size/mtime 自然方向：大/新在前。
+        let out = search(&index, &parse("sort:size", false));
+        assert_eq!(
+            out.hits.iter().map(|h| h.size).collect::<Vec<_>>(),
+            [300, 200, 100]
+        );
+        let out = search(&index, &parse("sort:mtime", false));
+        assert_eq!(names(&out), ["aaa.txt", "ccc.txt", "bbb.txt"]);
+        let out = search(&index, &parse("sort:-size", false));
+        assert_eq!(
+            out.hits.iter().map(|h| h.size).collect::<Vec<_>>(),
+            [100, 200, 300]
+        );
+        // 与名称词组合：命中集内排序。
+        let out = search(&index, &parse("a sort:mtime", false));
+        assert_eq!(names(&out), ["aaa.txt"]);
+        // Top-N 截断取全局前 N。
+        let mut q = parse("sort:size", false);
+        q.limit = 2;
+        let out = search(&index, &q);
+        assert_eq!(
+            out.hits.iter().map(|h| h.size).collect::<Vec<_>>(),
+            [300, 200]
+        );
+        // 非法 sort 值忽略：解析层保持默认；带词条时退回相关度排序。
+        assert_eq!(parse("sort:bogus", false).sort, SortSpec::default());
+        let out = search(&index, &parse("a sort:bogus", false));
+        assert_eq!(names(&out), ["aaa.txt"]);
     }
 }

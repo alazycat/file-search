@@ -4,7 +4,8 @@
 > 快照缓存、GUI/CLI 均已可用。3.3M 条目实测索引内存约 830 MB，查询 ~25 ms。
 > **已落地**：索引内存优化（只存小写文件名，1M 条目 178 MB）、zstd 快照压缩
 > （232k 条目 3.4 MB，约 10×）、磁盘清理分析 + 安全删除（`fsearch clean` 与界面「磁盘清理」）、
-> 内容搜索 `content:` / `grep:`（预算限制 + 命中行预览）。
+> 内容搜索 `content:` / `grep:`（预算限制 + 命中行预览）、
+> 正则 `re:` / 时间过滤 `mtime:` / 排序 `sort:` / 结果分组。
 > 本文件按「先正确性、再性能、再体验」排序，工作量为单人估算。
 
 ## 优先级总览
@@ -18,7 +19,7 @@
 | ✅ | 快照增量保存（base + delta 日志） | 减少每次全量重写 | 已完成 |
 | ✅ | 拼音首字母搜索（含 GUI 状态栏提示） | 中文用户高频刚需 | 已完成 |
 | ✅ | 内容搜索 `content:` / `grep:` | 从「找文件」升级到「找内容」 | 已完成 |
-| P1 | 正则 / 时间过滤 / 排序 / 分组 | 搜索表达力 | 2–3 天 |
+| ✅ | 正则 / 时间过滤 / 排序 / 分组 | 搜索表达力 | 已完成 |
 | ✅ | Workspace 化重构（参考 codex-rs 架构） | 可维护性：分层 crate、依赖单向 | 已完成 |
 | ✅ | GUI 迁移到 gpui-kit（GPUI GPU 渲染） | 现代渲染栈、组件库生态 | 已完成 |
 | P2 | 文件图标与匹配高亮 | 观感与可读性 | 2–3 天 |
@@ -240,4 +241,46 @@ live_index——全部 pre-existing，fs_core/clean 本次零改动）外全部�
 
 已知限制：无 BOM 的 UTF-16 被当作二进制跳过；GBK 对损坏混合编码文件是尽力而为；
 多词短语（引号包空格）不支持；负向内容匹配（`!content:`）未做；预算常量暂不可配置。
+
+### 9. 正则 / 时间过滤 / 排序 / 分组（已完成）
+
+目标：提升搜索表达力——正则匹配文件名、按修改时间过滤、自定义结果排序与分组展示。
+
+实现：
+
+- **正则 `re:模式`**（`crates/core/src/query.rs`）：引入 `regex` crate（workspace 集中钉版），
+  `Term` 新增编译好的大小写不敏感 `Regex`（`Mode::Regex`）。打分与 Glob 通道同构：
+  文件名命中 1000 > 路径组件 650 > 全路径 400。编译失败的模式被丢弃并记入
+  `SearchQuery.regex_errors`，GUI 结果区顶部与 CLI stderr 均有提示。模式保留原始大小写
+  （编译时统一 `case_insensitive`），`\d` 等转义不受路径分隔符归一化影响。
+- **时间过滤 `mtime:`**：语法对齐 `size:`（`> >= < <= =` 与 `A..B` 区间）。相对单位
+  `d`/`h`/`w`/`mo`(30 天)/`y`(365 天，支持小数)；绝对日期 `YYYY[-MM[-DD]]`（`/` 分隔亦可，
+  本地时区，利用 util 暴露的 `days_from_civil` + `local_offset_secs`）；`today` = 本地零点起。
+  区间终止端整个时段含入（`2024-01..2024-06` = 1–6 月）；`=` 匹配整个命名时段；裸值 = 自该
+  时刻起。解析产出 `min_mtime/max_mtime`（Unix 秒，含端点），在 `matches_common` 里与
+  size 同级的廉价过滤，零额外 I/O。
+- **排序 `sort:score|name|size|mtime`**：`SortSpec{key, reverse}`（`-` 前缀反向）。自然方向：
+  score/size/mtime 降序、name 升序；键相同按 `rank_order`（相关度）兜底。主比较器同时用于
+  每块的 Top-N 选择与最终排序（Top-N 选择可分解，非分数排序下截断仍取全局前 N）。
+  `metadata_pass` 显式排序请求优先于「纯内容查询按大小升序」的预算启发式。
+- **分组**：GUI「分组」按钮循环 无 → 扩展名 → 目录（`GroupBy`，纯展示不参与搜索），
+  `rebuild_rows` 产出组头 + 命中行序列（组按 key 排序、组内保持当前排序，稳定排序），
+  `row_of_hit` 维护命中下标 → 视觉行号映射供键盘导航滚动；`uniform_list` 行数随分组行数
+  变化，组头为只读行。CLI `--group-by ext|dir` 用 BTreeMap 按组输出 `== 组 · N 项 ==`
+  （组内保持排序；`--json` 下忽略）。扩展名组文件取小写扩展名、无扩展名占位、目录单独一组。
+- **接入**：GUI 过滤行新增 4 个排序按钮（选中后再点切换升降序，`↓` 自然方向 / `↑` 反向）
+  与分组按钮；`maybe_search` 变更检测与内容搜索回填签名纳入 `sort`；GUI 排序按钮优先于
+  查询文本里的 `sort:` token。CLI 新增 `--sort`（覆盖 `sort:` token）与 `--group-by`。
+  service 层零改动（`SearchQuery` 透传）。
+- **依赖**：`regex = "1"` 加入 workspace `[workspace.dependencies]`；core 新增
+  `file-search-util` 依赖（时区换算）。util 的 `days_from_civil` 与 `local_offset_secs`
+  改为 pub。
+
+测试：正则（精确/大小写不敏感/路径组件命中/与 ext 组合/无效模式丢弃与提示）、
+mtime（解析边界：相对单位/区间含端点/月粒度/`=` 整日/`/` 分隔/年粒度/非法输入；
+过滤行为：`>7d`/`<7d`/区间/`today`/绝对日期/与名称词组合）、sort（四种键与方向/
+无词条仅排序/与词条组合/Top-N 截断/非法值忽略）。GUI/CLI 构建冒烟通过。
+
+已知限制：正则不做高亮（与 glob/fuzzy 一致，高亮属 P2「匹配高亮」）；`mtime:` 无创建时间
+通道（索引只存 mtime）；GUI 分组头不参与选中与折叠；分组不改变 CLI `--json` 输出。
 

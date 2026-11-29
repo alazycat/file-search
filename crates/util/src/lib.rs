@@ -62,6 +62,11 @@ pub fn format_unix_time(secs: u32) -> String {
 static LOCAL_OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
 
 /// Seconds east of UTC, sampled once per process.
+pub fn local_offset_secs() -> i64 {
+    *LOCAL_OFFSET.get_or_init(local_offset_seconds)
+}
+
+/// Seconds east of UTC, sampled once per process.
 fn local_offset_seconds() -> i64 {
     #[cfg(windows)]
     {
@@ -87,7 +92,8 @@ fn local_offset_seconds() -> i64 {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;

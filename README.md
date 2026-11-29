@@ -11,7 +11,10 @@ Windows 11 上的快速本地文件搜索工具，纯 Rust 实现。Everything �
 - 普通权限自动回退到并行目录遍历（Windows 下用 `FindFirstFileW` 批量读取名称、大小、时间）
 - 启动时用 USN 变更日志（`FSCTL_QUERY_USN_JOURNAL` + `FSCTL_READ_USN_JOURNAL`）判断磁盘是否变化：只增量读取日志并忽略本程序自己的缓存写入，无实质变化则直接跳过扫描
 - 毫秒级搜索：内存索引 + `memchr` SIMD 子串匹配 + Rayon 并行
-- 过滤器：`ext:`、`type:`、`size:`、`in:`、`!排除`、`*`/`?` 通配符、模糊（子序列）匹配
+- 过滤器：`ext:`、`type:`、`size:`、`mtime:`、`in:`、`!排除`、`*`/`?` 通配符、模糊（子序列）匹配
+- **正则匹配**：`re:模式` 大小写不敏感正则（`regex` 引擎，编译失败自动忽略并提示）
+- **排序与分组**：`sort:score|name|size|mtime`（界面排序按钮 / CLI `--sort`）、结果按扩展名或
+  父目录分组显示（界面分组按钮 / CLI `--group-by ext|dir`）
 - **内容搜索**：`content:词` / `grep:词` 逐文件读内容匹配（UTF-8 / UTF-16 / GBK，二进制跳过），
   返回命中行预览；受预算限制（单文件 ≤4MB、总读取 ≤256MB 或 5 秒），超限标记「可能不完整」
 - 实时监听：新建 / 删除 / 重命名后自动更新索引，无需重扫
@@ -110,11 +113,15 @@ MFT 路径的健壮性（决定快速索引是否真的可用）：
 | `ext:rs,py` | 只要 `.rs` / `.py` 文件 |
 | `type:dir`、`type:file` | 只要目录 / 文件（也可用界面上的分段按钮） |
 | `size:>10mb`、`size:<200k`、`size:1mb..2gb` | 大小过滤（支持 `> >= < <= =` 和区间） |
+| `mtime:>7d`、`mtime:<2024-01-01`、`mtime:2024-01..2024-06`、`mtime:today` | 修改时间过滤：相对单位 `d`/`h`/`w`/`mo`(30 天)/`y`(365 天，支持小数)；绝对日期 `YYYY[-MM[-DD]]`（本地时区，`/` 分隔亦可）；区间终止端整个时段含入；`=` 整个命名时段；裸值 = 自该时刻起 |
+| `re:模式` | **正则匹配**文件名与路径（`re:report_\d{4}`），大小写不敏感；与 glob/fuzzy 通道并列打分（文件名命中 > 路径组件 > 全路径）；无效模式被丢弃并在界面/命令行提示 |
+| `sort:mtime` | 结果排序：`score`（默认相关度）/`name`/`size`/`mtime`；自然方向为 score/size/mtime 降序、name 升序，`-` 前缀反向（`sort:-name`）。界面排序按钮选中后再点可切换升降序 |
 | `in:D:\code`、`path:D:\code` | 限定目录 |
 | `content:词`、`grep:词` | **按文件内容搜索**：读文件内容匹配（大小写不敏感），结果显示首个命中行（行号 + 文本）。多个 `content:` 词之间是「与」。可与文件名词 / `ext:` / `size:` / `in:` 组合；不带任何其他条件时全库扫描（受预算限制，见下） |
 | `!node_modules` | 排除路径中包含该词的项 |
 | `*.log`、`report?.docx` | glob 通配符 |
 | `模糊匹配` 开关 | 子序列匹配，如 `rprt` 命中 `report` |
+| 分组显示 | 界面「分组」按钮循环 无 → 扩展名 → 目录；CLI `--group-by ext|dir` 按组输出（组按 key 排序，组内保持当前排序；`--json` 下忽略） |
 
 多个关键词是「与」关系；路径中的 `/` 会自动当作 `\`。
 
@@ -132,6 +139,11 @@ fsearch -r "D:\work" report --stats --limit 10
 
 # 忽略缓存重新扫描，JSON 输出
 fsearch --refresh --json ext:log size:>100mb
+
+# 正则 / 时间过滤 / 排序 / 分组
+fsearch "re:report_\d{4}" --limit 20
+fsearch mtime:>7d size:>10mb --sort mtime
+fsearch "*.md" --group-by dir --sort -size
 
 # 强制管理员模式（MFT）/ 强制普通模式
 fsearch --mft ext:log
@@ -226,7 +238,7 @@ crates/
 │   ├── index     内存索引：路径 arena + 条目数组 + 并行目录遍历
 │   ├── fast      NTFS MFT 快速索引、卷信息 ioctl、USN 新鲜度校验
 │   ├── usn       USN 日志读取（V2/V3 记录解析、FRN、缓存写入识别）
-│   ├── query     查询解析、过滤、并行匹配、打分排序；内容搜索两阶段（metadata_pass / content_pass）
+│   ├── query     查询解析（含 re:/mtime:/sort:）、过滤、并行匹配、打分与多键排序；内容搜索两阶段（metadata_pass / content_pass）
 │   ├── content   内容匹配：预算（字节/时间）、编码解码（UTF-8/UTF-16 BOM/GBK）、二进制跳过、命中行提取
 │   ├── store     配置、zstd 快照（v6：FRN/USN 标记）与增量日志（base + delta）
 │   └── pinyin    拼音首字母生成
@@ -266,8 +278,9 @@ MFT 关键实现（`crates/core/src/fast.rs`）：
 - `FSCTL_READ_USN_JOURNAL` 在下次启动读取增量；`%LOCALAPPDATA%`/`%APPDATA%` 下本程序目录产生的 USN 记录会被忽略（否则写缓存本身就会让标记失效）
 - 快照 v3 保存索引来源（MFT/遍历/混合）和每卷 USN 标记
 
-搜索流程：解析查询 → 按 8K 条目并行分块扫描（先做 kind/ext/size/路径前缀等廉价过滤）→
-每块保留 Top-N → 合并排序（文件名命中 > 前缀 > 子串 > 仅路径命中，浅路径优先）。
+搜索流程：解析查询 → 按 8K 条目并行分块扫描（先做 kind/ext/size/mtime/路径前缀等廉价过滤）→
+匹配打分 → 每块按 `sort:` 键保留 Top-N（默认相关度分数，键相同按相关度兜底）→ 合并排序
+（文件名命中 > 前缀 > 子串 > 仅路径命中，浅路径优先）。
 
 内容搜索（`content:`）走两阶段：`metadata_pass` 在索引读锁内完成名称/元数据筛选与打分
 （目录与超 4MB 的文件直接排除；候选按相关性排序，纯内容查询按大小升序，上限 5 万个）→

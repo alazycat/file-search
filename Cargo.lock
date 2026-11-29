@@ -1595,11 +1595,13 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "file-search-platform",
+ "file-search-util",
  "memchr",
  "mft",
  "parking_lot 0.13.0",
  "pinyin",
  "rayon",
+ "regex",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",

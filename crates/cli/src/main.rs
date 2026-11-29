@@ -1,12 +1,13 @@
 //! `fsearch` — command-line front end (handy for scripts and for checking the
 //! index without a GUI).
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use fs_core::fast;
 use fs_core::index::{self, BuildOptions, IndexSource};
-use fs_core::query::{self, Kind};
+use fs_core::query::{self, Hit, Kind};
 use fs_core::store;
 use fs_util as util;
 
@@ -20,6 +21,10 @@ fsearch — 快速文件搜索 (Windows)
   ext:rs,py        只匹配指定扩展名
   type:file        只匹配文件        type:dir      只匹配目录
   size:>10mb       大小过滤 (支持 >,<,>=,<=,=, 以及 1mb..2gb)
+  mtime:>7d        修改时间过滤（相对 7d/12h/2w/1mo/1y，绝对 2024-01-01，
+                   today，区间 2024-01..2024-06；>=/<= 含端点）
+  re:模式          正则匹配文件名/路径（如 re:report_\\d{4}；大小写不敏感）
+  sort:mtime       结果排序 (score/name/size/mtime，- 前缀反向，如 sort:-mtime)
   in:D:\\work      限定目录        !word        排除包含 word 的路径
   content:词       按文件内容搜索（同 grep:；UTF-8/UTF-16/GBK，二进制跳过；
                    受预算限制：单文件 ≤4MB、总读取 ≤256MB 或 5 秒）
@@ -31,6 +36,8 @@ fsearch — 快速文件搜索 (Windows)
   -f, --fuzzy          模糊匹配 (子序列)
       --dir            只输出目录
       --file           只输出文件
+      --sort <方式>    同 sort: token (如 --sort -mtime)
+      --group-by <键>  按扩展名(ext)/父目录(dir)分组输出 (--json 下忽略)
       --refresh        忽略缓存，重新扫描
       --no-cache       不读写索引缓存
       --mft            强制使用 NTFS MFT 快速索引（需管理员权限）
@@ -50,6 +57,8 @@ struct Args {
     limit: usize,
     fuzzy: bool,
     kind: Option<Kind>,
+    sort: Option<String>,
+    group_by: Option<String>,
     refresh: bool,
     no_cache: bool,
     force_mft: bool,
@@ -66,6 +75,8 @@ fn parse_args() -> Result<Args, String> {
         limit: 50,
         fuzzy: false,
         kind: None,
+        sort: None,
+        group_by: None,
         refresh: false,
         no_cache: false,
         force_mft: false,
@@ -95,6 +106,12 @@ fn parse_args() -> Result<Args, String> {
             "-f" | "--fuzzy" => args.fuzzy = true,
             "--dir" => args.kind = Some(Kind::Dir),
             "--file" => args.kind = Some(Kind::File),
+            "--sort" => {
+                args.sort = Some(it.next().ok_or("--sort 需要一个排序方式参数")?);
+            }
+            "--group-by" => {
+                args.group_by = Some(it.next().ok_or("--group-by 需要 ext 或 dir")?);
+            }
             "--refresh" => args.refresh = true,
             "--no-cache" => args.no_cache = true,
             "--mft" => args.force_mft = true,
@@ -118,6 +135,34 @@ fn main() -> ExitCode {
             eprintln!("错误: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn print_hit(hit: &Hit, stats: bool) {
+    if stats {
+        println!(
+            "{}\t{}\t{}\t{}",
+            util::human_size(hit.size),
+            util::format_unix_time(hit.mtime),
+            if hit.is_dir { "DIR " } else { "FILE" },
+            hit.path
+        );
+    } else {
+        println!("{}", hit.path);
+    }
+    if let Some(line) = &hit.line {
+        println!("    行{}: {}", line.no, line.text);
+    }
+}
+
+/// 分组 key：文件取小写扩展名（无扩展名给占位名），目录单独一组。
+fn group_ext_key(hit: &Hit) -> String {
+    if hit.is_dir {
+        return "(目录)".into();
+    }
+    match hit.name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => "(无扩展名)".into(),
     }
 }
 
@@ -248,6 +293,23 @@ fn run() -> Result<ExitCode, String> {
     if let Some(kind) = args.kind {
         q.kind = kind;
     }
+    // --sort 覆盖查询里的 sort: token（与 kind 覆盖同语义）。
+    if let Some(sort) = &args.sort {
+        match query::parse_sort(sort) {
+            Some(spec) => q.sort = spec,
+            None => {
+                return Err(
+                    "--sort 仅支持 score/name/size/mtime（可加 - 前缀反向，如 -mtime）".into(),
+                );
+            }
+        }
+    }
+    if let Some(gb) = &args.group_by
+        && gb != "ext"
+        && gb != "dir"
+    {
+        return Err("--group-by 仅支持 ext（扩展名）或 dir（父目录）".into());
+    }
 
     let outcome = query::search(&index, &q);
     if args.json {
@@ -271,23 +333,35 @@ fn run() -> Result<ExitCode, String> {
             "{}",
             serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
         );
-    } else {
+    } else if let Some(gb) = args.group_by.as_deref() {
+        // 分组输出：组按 key 排序（BTreeMap），组内保持当前排序。
+        let mut groups: BTreeMap<String, Vec<&Hit>> = BTreeMap::new();
         for hit in &outcome.hits {
-            if args.stats {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    util::human_size(hit.size),
-                    util::format_unix_time(hit.mtime),
-                    if hit.is_dir { "DIR " } else { "FILE" },
-                    hit.path
-                );
+            let key = match gb {
+                "dir" => util::parent_of(&hit.path).to_string(),
+                _ => group_ext_key(hit),
+            };
+            groups.entry(key).or_default().push(hit);
+        }
+        for (key, hits) in &groups {
+            let label = if gb == "dir" {
+                key.clone()
             } else {
-                println!("{}", hit.path);
-            }
-            if let Some(line) = &hit.line {
-                println!("    行{}: {}", line.no, line.text);
+                format!("扩展名 {key}")
+            };
+            println!("== {label} · {} 项 ==", hits.len());
+            for hit in hits {
+                print_hit(hit, args.stats);
             }
         }
+    } else {
+        for hit in &outcome.hits {
+            print_hit(hit, args.stats);
+        }
+    }
+
+    if !q.regex_errors.is_empty() {
+        eprintln!("注意: 无效正则已忽略 —— {}", q.regex_errors.join("；"));
     }
 
     if outcome.content_truncated {

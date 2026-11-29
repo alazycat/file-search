@@ -28,7 +28,7 @@ use gpui_kit::{
 
 use fs_clean::{self as clean, CleanReport, Safety, ScanOptions, delete::DeleteMode};
 use fs_core::index::IndexSource;
-use fs_core::query::{self, Kind, PinyinMode, SearchOutcome};
+use fs_core::query::{self, Hit, Kind, PinyinMode, SearchOutcome, SortKey, SortSpec};
 use fs_core::store::{self, Config};
 use fs_platform as platform;
 use fs_service::service::{self, IndexStore, Phase};
@@ -173,6 +173,22 @@ enum Tab {
     Clean,
 }
 
+/// 结果列表分组方式（纯展示，不参与搜索）。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum GroupBy {
+    #[default]
+    None,
+    Ext,
+    Dir,
+}
+
+/// 结果列表的渲染行：分组头或命中项（`Item` 存命中下标）。
+#[derive(Clone)]
+enum GroupRow {
+    Header(String),
+    Item(usize),
+}
+
 #[derive(Default)]
 struct CleanState {
     report: Option<CleanReport>,
@@ -219,12 +235,21 @@ pub struct SearchApp {
     searched_fuzzy: bool,
     searched_pinyin: PinyinMode,
     searched_content: bool,
+    searched_sort: SortSpec,
+    /// 无效正则提示（`re:` 编译失败被丢弃的模式）。
+    regex_errors: Vec<String>,
     /// 内容搜索在后台线程执行中（完成后回填 outcome）。
     content_pending: bool,
     last_generation: u64,
 
     kind_filter: Kind,
     fuzzy: bool,
+    sort: SortSpec,
+    group_by: GroupBy,
+    /// 分组渲染的行序列（不分组时与 hits 一一对应）。
+    group_rows: Vec<GroupRow>,
+    /// 命中下标 → 视觉行号（分组时两者错开，供键盘导航滚动）。
+    row_of_hit: Vec<usize>,
     limit: usize,
     selected: usize,
     scroll_handle: UniformListScrollHandle,
@@ -292,15 +317,58 @@ impl SearchApp {
             searched_fuzzy: false,
             searched_pinyin: PinyinMode::Off,
             searched_content: false,
+            searched_sort: SortSpec::default(),
+            regex_errors: Vec::new(),
             content_pending: false,
             last_generation: 0,
             kind_filter: Kind::Any,
+            sort: SortSpec::default(),
+            group_by: GroupBy::None,
+            group_rows: Vec::new(),
+            row_of_hit: Vec::new(),
             selected: 0,
             scroll_handle: UniformListScrollHandle::new(),
             show_settings: false,
             config,
             last_size_save: Instant::now(),
         }
+    }
+
+    /// 依据 group_by 重建结果列表的行序列（组头 + 命中行）。
+    /// 组按 key 排序（目录按路径、扩展名字母序），组内保持当前排序；
+    /// `row_of_hit` 把命中下标映射到视觉行号，供键盘导航滚动。
+    fn rebuild_rows(&mut self) {
+        let hits = &self.outcome.hits;
+        if self.group_by == GroupBy::None {
+            self.group_rows = (0..hits.len()).map(GroupRow::Item).collect();
+            self.row_of_hit = (0..hits.len()).collect();
+            return;
+        }
+        let keys: Vec<String> = hits
+            .iter()
+            .map(|hit| match self.group_by {
+                GroupBy::Dir => util::parent_of(&hit.path).to_string(),
+                GroupBy::Ext => group_ext_key(hit),
+                GroupBy::None => String::new(),
+            })
+            .collect();
+        // 稳定排序：同组内保持原有（相关度/排序键）顺序。
+        let mut order: Vec<usize> = (0..hits.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+
+        let mut rows: Vec<GroupRow> = Vec::with_capacity(hits.len() * 2);
+        let mut row_of_hit = vec![0usize; hits.len()];
+        let mut last_key: Option<&str> = None;
+        for &h in &order {
+            if last_key != Some(keys[h].as_str()) {
+                rows.push(GroupRow::Header(keys[h].clone()));
+                last_key = Some(&keys[h]);
+            }
+            row_of_hit[h] = rows.len();
+            rows.push(GroupRow::Item(h));
+        }
+        self.group_rows = rows;
+        self.row_of_hit = row_of_hit;
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -328,7 +396,8 @@ impl SearchApp {
         let changed = generation != self.last_generation
             || self.query_text != self.searched_for
             || self.kind_filter != self.searched_kind
-            || self.fuzzy != self.searched_fuzzy;
+            || self.fuzzy != self.searched_fuzzy
+            || self.sort != self.searched_sort;
         if !changed {
             return false;
         }
@@ -336,6 +405,7 @@ impl SearchApp {
         self.searched_for.clone_from(&self.query_text);
         self.searched_kind = self.kind_filter;
         self.searched_fuzzy = self.fuzzy;
+        self.searched_sort = self.sort;
 
         let mut q = query::parse(&self.query_text, self.fuzzy);
         self.searched_pinyin = q.pinyin_mode;
@@ -343,17 +413,22 @@ impl SearchApp {
         if self.kind_filter != Kind::Any {
             q.kind = self.kind_filter;
         }
+        // GUI 排序按钮优先于查询文本里的 sort: token（与 kind 覆盖同语义）。
+        q.sort = self.sort;
         q.limit = self.limit;
 
         if q.has_content() {
             self.content_pending = true;
             self.outcome = SearchOutcome::default();
             self.selected = 0;
+            self.rebuild_rows();
             let store = self.store.clone();
+            let regex_errors = q.regex_errors.clone();
             let sig = (
                 self.query_text.clone(),
                 self.kind_filter,
                 self.fuzzy,
+                self.sort,
                 generation,
             );
             cx.spawn(async move |this, cx| {
@@ -366,10 +441,13 @@ impl SearchApp {
                     if app.searched_for == sig.0
                         && app.searched_kind == sig.1
                         && app.searched_fuzzy == sig.2
-                        && generation == sig.3
+                        && app.searched_sort == sig.3
+                        && generation == sig.4
                     {
                         app.content_pending = false;
                         app.outcome = out;
+                        app.regex_errors = regex_errors;
+                        app.rebuild_rows();
                         app.selected = app.selected.min(app.outcome.hits.len().saturating_sub(1));
                         cx.notify();
                     }
@@ -381,6 +459,8 @@ impl SearchApp {
 
         self.content_pending = false;
         self.outcome = self.store.search(&q);
+        self.regex_errors = q.regex_errors;
+        self.rebuild_rows();
         self.selected = self.selected.min(self.outcome.hits.len().saturating_sub(1));
         true
     }
@@ -447,7 +527,10 @@ impl SearchApp {
             let next = (self.selected as i64 + delta).clamp(0, len as i64 - 1) as usize;
             if next != self.selected {
                 self.selected = next;
-                self.scroll_handle.scroll_to_item(next, ScrollStrategy::Nearest);
+                // 分组时视觉行号 ≠ 命中下标，经 row_of_hit 映射。
+                if let Some(&row) = self.row_of_hit.get(next) {
+                    self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+                }
                 cx.notify();
             }
         }
@@ -898,6 +981,11 @@ impl SearchApp {
                                 }
                             }),
                     )
+                    .child(self.sort_button("sort-score", "相关度", SortKey::Score, entity.clone()))
+                    .child(self.sort_button("sort-name", "名称", SortKey::Name, entity.clone()))
+                    .child(self.sort_button("sort-size", "大小", SortKey::Size, entity.clone()))
+                    .child(self.sort_button("sort-mtime", "时间", SortKey::Mtime, entity.clone()))
+                    .child(self.group_button(entity.clone()))
                     .child(div().flex_1())
                     .child(
                         Button::new("rebuild")
@@ -971,6 +1059,68 @@ impl SearchApp {
             })
     }
 
+    /// 排序按钮：选中后点击在自然方向（↓ 大/新在前）与反向（↑）间切换。
+    fn sort_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        key: SortKey,
+        entity: Entity<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.sort.key == key;
+        let label = if active {
+            let arrow = if self.sort.reverse { "↑" } else { "↓" };
+            format!("{label} {arrow}")
+        } else {
+            label.to_string()
+        };
+        Button::new(id)
+            .label(label)
+            .ghost()
+            .small()
+            .selected(active)
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |app, cx| {
+                    if app.sort.key == key {
+                        app.sort.reverse = !app.sort.reverse;
+                    } else {
+                        app.sort = SortSpec {
+                            key,
+                            reverse: false,
+                        };
+                    }
+                    if app.maybe_search(cx) {
+                        cx.notify();
+                    }
+                })
+            })
+    }
+
+    /// 分组切换按钮：循环 无 → 扩展名 → 目录。
+    fn group_button(&self, entity: Entity<Self>) -> impl IntoElement + use<> {
+        let label = match self.group_by {
+            GroupBy::None => "分组: 无",
+            GroupBy::Ext => "分组: 扩展名",
+            GroupBy::Dir => "分组: 目录",
+        };
+        Button::new("group-by")
+            .label(label)
+            .ghost()
+            .small()
+            .selected(self.group_by != GroupBy::None)
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |app, cx| {
+                    app.group_by = match app.group_by {
+                        GroupBy::None => GroupBy::Ext,
+                        GroupBy::Ext => GroupBy::Dir,
+                        GroupBy::Dir => GroupBy::None,
+                    };
+                    app.rebuild_rows();
+                    cx.notify();
+                })
+            })
+    }
+
     fn results_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let phase = self.store.status.read().phase;
         let query_empty = self.query_text.trim().is_empty();
@@ -993,7 +1143,7 @@ impl SearchApp {
                 } else {
                     empty_hint(
                         "输入关键词开始搜索",
-                        "支持 ext:rs · size:>10mb · in:D:\\code · content:词 · *.log · !排除 · type:dir".to_string(),
+                        "支持 ext:rs · size:>10mb · mtime:>7d · re:模式 · in:D:\\code · content:词 · sort:mtime · *.log · !排除".to_string(),
                     )
                     .into_any_element()
                 })
@@ -1018,6 +1168,17 @@ impl SearchApp {
                     )
                     .into_any_element()
                 })
+            })
+            .when(!query_empty && !self.regex_errors.is_empty(), |d| {
+                let errs = self.regex_errors.join("；");
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .pb(px(2.))
+                        .text_size(px(12.))
+                        .text_color(cx.theme().warning)
+                        .child(format!("无效正则已忽略: {errs}")),
+                )
             })
             .when(!query_empty && !no_hits, |d| {
                 let total = self.outcome.total;
@@ -1059,12 +1220,33 @@ impl SearchApp {
         let entity = cx.entity();
         let theme = cx.theme().clone();
         let selected = self.selected;
-        let total = self.outcome.hits.len();
+        let total = self.group_rows.len();
 
-                        uniform_list("results", total, cx.processor(
+        uniform_list("results", total, cx.processor(
             move |this: &mut SearchApp, range: std::ops::Range<usize>, _window, _cx| {
                 let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
-                for i in range {
+                for r in range {
+                    let Some(GroupRow::Item(i)) = this.group_rows.get(r) else {
+                        // 分组头行（不参与选中与点击）。
+                        if let Some(GroupRow::Header(label)) = this.group_rows.get(r) {
+                            let label = SharedString::from(label.clone());
+                            rows.push(
+                                div()
+                                    .id(SharedString::from(format!("g{r}")))
+                                    .h(ROW_HEIGHT)
+                                    .flex()
+                                    .items_center()
+                                    .px(px(12.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(label)
+                                    .into_any_element(),
+                            );
+                        }
+                        continue;
+                    };
+                    let i = *i;
                     let Some(hit) = this.outcome.hits.get(i) else {
                         continue;
                     };
@@ -2089,6 +2271,17 @@ impl SearchApp {
 
 fn field_label(text: &'static str, color: gpui_kit::Hsla) -> impl IntoElement + use<> {
     div().text_size(px(12.)).text_color(color).child(text)
+}
+
+/// 分组 key：文件取小写扩展名（无扩展名给占位名），目录单独一组。
+fn group_ext_key(hit: &Hit) -> String {
+    if hit.is_dir {
+        return "(目录)".into();
+    }
+    match hit.name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => "(无扩展名)".into(),
+    }
 }
 
 fn empty_hint(title: &'static str, subtitle: String) -> impl IntoElement + use<> {

@@ -10,10 +10,12 @@ name = "fs_core"
 
 [dependencies]
 file-search-platform = { workspace = true }
+file-search-util = { workspace = true }
 encoding_rs = { workspace = true }
 memchr = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }
+regex = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
