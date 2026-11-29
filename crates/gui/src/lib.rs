@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::{Assets, IconName};
+use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -22,8 +22,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     actions, div, hsla, px, relative, size, uniform_list, App, AnyWindowHandle, Bounds, ClickEvent,
-    ClipboardItem, Context, Entity, FontWeight, KeyBinding, Pixels, Render, ScrollStrategy,
-    SharedString, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    ClipboardItem, Context, Entity, FontWeight, HighlightStyle, KeyBinding, Pixels, Render,
+    ScrollStrategy, SharedString, StyledText, TextStyle, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowOptions,
 };
 
 use fs_clean::{self as clean, CleanReport, Safety, ScanOptions, delete::DeleteMode};
@@ -40,6 +41,8 @@ const FILE_COLOR: gpui_kit::Hsla = hsla(209. / 360., 0.63, 0.60, 1.0);
 const DIM_TEXT: gpui_kit::Hsla = hsla(0., 0., 0.60, 1.0);
 const DIM2_TEXT: gpui_kit::Hsla = hsla(0., 0., 0.45, 1.0);
 const SELECTED_BG: gpui_kit::Hsla = hsla(203. / 360., 0.79, 0.24, 1.0);
+/// 查询命中片段的高亮色（琥珀色，与目录色同一色相族，深底上醒目）。
+const MATCH_COLOR: gpui_kit::Hsla = hsla(48. / 360., 0.90, 0.62, 1.0);
 
 actions!(
     fsearch,
@@ -62,7 +65,7 @@ pub fn run() {
     let initial_size = restore_size(&config);
 
     gpui_kit::application()
-        .with_assets(Assets)
+        .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
 
@@ -236,6 +239,8 @@ pub struct SearchApp {
     searched_pinyin: PinyinMode,
     searched_content: bool,
     searched_sort: SortSpec,
+    /// 本次结果对应的解析查询（供渲染时计算匹配高亮区间）。
+    searched_query: query::SearchQuery,
     /// 无效正则提示（`re:` 编译失败被丢弃的模式）。
     regex_errors: Vec<String>,
     /// 内容搜索在后台线程执行中（完成后回填 outcome）。
@@ -318,6 +323,7 @@ impl SearchApp {
             searched_pinyin: PinyinMode::Off,
             searched_content: false,
             searched_sort: SortSpec::default(),
+            searched_query: query::SearchQuery::default(),
             regex_errors: Vec::new(),
             content_pending: false,
             last_generation: 0,
@@ -408,6 +414,7 @@ impl SearchApp {
         self.searched_sort = self.sort;
 
         let mut q = query::parse(&self.query_text, self.fuzzy);
+        self.searched_query = q.clone();
         self.searched_pinyin = q.pinyin_mode;
         self.searched_content = q.has_content();
         if self.kind_filter != Kind::Any {
@@ -1253,10 +1260,23 @@ impl SearchApp {
                     let is_dir = hit.is_dir;
                     let name = SharedString::from(hit.name.clone());
                     let parent = SharedString::from(util::parent_of(&hit.path));
-                    // 内容命中行预览：替代父目录展示，tooltip 里两者都保留。
-                    let preview = hit.line.as_ref().map(|l| {
-                        SharedString::from(format!("行{}: {}", l.no, l.text))
-                    });
+                    // 匹配高亮区间：名称列按查询词条，内容预览按 content 词
+                    // （偏移加上「行N: 」前缀的字节长度）。
+                    let name_ranges = query::highlight_ranges(&hit.name, &this.searched_query);
+                    let (preview, preview_ranges) = match &hit.line {
+                        Some(l) => {
+                            let prefix = format!("行{}: ", l.no);
+                            let off = prefix.len();
+                            let mut text = prefix.clone();
+                            text.push_str(&l.text);
+                            let ranges = query::content_ranges(&l.text, &this.searched_query.content)
+                                .into_iter()
+                                .map(|rg| (rg.start + off)..(rg.end + off))
+                                .collect();
+                            (SharedString::from(text), ranges)
+                        }
+                        None => (parent.clone(), Vec::new()),
+                    };
                     let tip = SharedString::from(match &hit.line {
                         Some(l) => format!("{}\n行{}: {}", hit.path, l.no, l.text),
                         None => hit.path.clone(),
@@ -1325,10 +1345,9 @@ impl SearchApp {
                                 )
                             })
                             .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .text_color(if is_dir { DIR_COLOR } else { FILE_COLOR })
-                                    .child(if is_dir { "▸" } else { "•" }),
+                                Icon::new(hit_icon(hit))
+                                    .small()
+                                    .text_color(if is_dir { DIR_COLOR } else { FILE_COLOR }),
                             )
                             .child(
                                 div()
@@ -1337,18 +1356,26 @@ impl SearchApp {
                                     .mx(px(8.))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_size(px(14.))
-                                    .text_color(theme.foreground)
-                                    .child(name),
+                                    .child(styled_text(
+                                        name,
+                                        name_ranges,
+                                        theme.font_family.clone(),
+                                        px(14.),
+                                        theme.foreground,
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(preview.unwrap_or(parent)),
+                                    .child(styled_text(
+                                        preview,
+                                        preview_ranges,
+                                        theme.font_family.clone(),
+                                        px(12.),
+                                        theme.muted_foreground,
+                                    )),
                             )
                             .into_any_element(),
                     );
@@ -2284,6 +2311,81 @@ fn group_ext_key(hit: &Hit) -> String {
     }
 }
 
+/// 命中项的行首图标：目录用 folder，文件按扩展名分类（Lucide 图标，
+/// 由 `AllAssets` 全量资源内嵌）。
+fn hit_icon(hit: &Hit) -> IconName {
+    if hit.is_dir {
+        return IconName::Folder;
+    }
+    let ext = match hit.name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => return IconName::File,
+    };
+    match ext.as_str() {
+        "rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp"
+        | "cc" | "cxx" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "cs" | "lua" | "sql"
+        | "sh" | "ps1" | "bat" | "cmd" | "asm" | "r" | "dart" | "vue" | "svelte" => {
+            IconName::FileCode
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff"
+        | "heic" => IconName::FileImage,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => IconName::Video,
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" => IconName::FileMusic,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" => {
+            IconName::FileArchive
+        }
+        "xls" | "xlsx" | "csv" | "ods" => IconName::FileSpreadsheet,
+        "pdf" | "doc" | "docx" | "ppt" | "pptx" | "txt" | "md" | "rtf" | "odt" | "log" => {
+            IconName::FileText
+        }
+        "exe" | "dll" | "msi" | "sys" | "bin" | "so" | "dylib" => IconName::FileCog,
+        _ => IconName::File,
+    }
+}
+
+/// 查询命中片段的高亮样式：琥珀色 + 半粗（选中深蓝底上同样可读）。
+fn match_highlight() -> HighlightStyle {
+    HighlightStyle {
+        color: Some(MATCH_COLOR),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    }
+}
+
+/// 名称/预览列的文本元素：有高亮区间时用 `StyledText` 分段着色加粗（单次
+/// shaping、单行裁剪与原文本路径一致）；无高亮时退回普通文本子节点，保持
+/// 原有的继承样式渲染。
+fn styled_text(
+    text: SharedString,
+    ranges: Vec<std::ops::Range<usize>>,
+    font_family: SharedString,
+    size: Pixels,
+    color: gpui_kit::Hsla,
+) -> gpui_kit::AnyElement {
+    if ranges.is_empty() {
+        return div()
+            .text_size(size)
+            .text_color(color)
+            .child(text)
+            .into_any_element();
+    }
+    let style = TextStyle {
+        font_family,
+        font_size: size.into(),
+        color,
+        ..TextStyle::default()
+    };
+    StyledText::new(text)
+        .with_default_highlights(
+            &style,
+            ranges
+                .into_iter()
+                .map(|r| (r, match_highlight()))
+                .collect::<Vec<_>>(),
+        )
+        .into_any_element()
+}
+
 fn empty_hint(title: &'static str, subtitle: String) -> impl IntoElement + use<> {
     div()
         .flex()
@@ -2353,4 +2455,63 @@ fn collapsible_section(
         .when(expanded, |d| {
             d.child(div().flex().flex_col().pl(px(16.)).children(items))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::AssetSource as _;
+
+    /// `hit_icon` 用到的每个图标都必须能从内嵌资源加载，否则行首会渲染成
+    /// 空白（gpui 对无法解析的 SVG 路径静默不画）。
+    #[test]
+    fn hit_icon_assets_are_bundled() {
+        let used = [
+            IconName::Folder,
+            IconName::File,
+            IconName::FileCode,
+            IconName::FileImage,
+            IconName::Video,
+            IconName::FileMusic,
+            IconName::FileArchive,
+            IconName::FileSpreadsheet,
+            IconName::FileText,
+            IconName::FileCog,
+        ];
+        for icon in used {
+            assert!(
+                AllAssets.load(&icon.path()).unwrap().is_some(),
+                "missing bundled icon: {}",
+                icon.path()
+            );
+        }
+    }
+
+    /// 图标分类的基本覆盖：目录、常见扩展名、无扩展名、隐藏文件。
+    #[test]
+    fn hit_icon_classification() {
+        let hit = |name: &str, is_dir: bool| Hit {
+            idx: 0,
+            score: 0,
+            path: format!(r"C:\{name}"),
+            name: name.to_string(),
+            size: 0,
+            mtime: 0,
+            is_dir,
+            line: None,
+        };
+        assert_eq!(hit_icon(&hit("", true)), IconName::Folder);
+        assert_eq!(hit_icon(&hit("main.rs", false)), IconName::FileCode);
+        assert_eq!(hit_icon(&hit("photo.PNG", false)), IconName::FileImage);
+        assert_eq!(hit_icon(&hit("movie.mp4", false)), IconName::Video);
+        assert_eq!(hit_icon(&hit("song.flac", false)), IconName::FileMusic);
+        assert_eq!(hit_icon(&hit("backup.tar.gz", false)), IconName::FileArchive);
+        assert_eq!(hit_icon(&hit("data.csv", false)), IconName::FileSpreadsheet);
+        assert_eq!(hit_icon(&hit("manual.pdf", false)), IconName::FileText);
+        assert_eq!(hit_icon(&hit("app.exe", false)), IconName::FileCog);
+        assert_eq!(hit_icon(&hit("README", false)), IconName::File);
+        // 隐藏文件（stem 为空）与以点结尾的名称都归为通用文件。
+        assert_eq!(hit_icon(&hit(".gitignore", false)), IconName::File);
+        assert_eq!(hit_icon(&hit("weird.", false)), IconName::File);
+    }
 }

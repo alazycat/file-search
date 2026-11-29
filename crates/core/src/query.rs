@@ -714,14 +714,17 @@ fn glob_match(pattern: &[char], text: &[char]) -> bool {
     p == pattern.len()
 }
 
-fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
+/// Greedy subsequence match of `pattern` inside `name`: returns the score and
+/// the byte ranges of the matched characters (ascending, adjacent chars merged).
+fn fuzzy_positions(name: &str, pattern: &[char]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
     if pattern.is_empty() {
-        return Some(0);
+        return Some((0, Vec::new()));
     }
     let mut iter = name.char_indices();
     let mut prev_end: Option<usize> = None;
     let mut start = 0usize;
     let mut gaps = 0u32;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for &pc in pattern {
         let (i, c) = loop {
             let (i, c) = iter.next()?;
@@ -737,7 +740,12 @@ fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
             }
             None => start = i,
         }
-        prev_end = Some(i + c.len_utf8());
+        let end = i + c.len_utf8();
+        match ranges.last_mut() {
+            Some(last) if last.end == i => last.end = end,
+            _ => ranges.push(i..end),
+        }
+        prev_end = Some(end);
     }
     let end = prev_end.unwrap_or(start);
     let span = (end - start) as u32;
@@ -748,7 +756,11 @@ fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
     if name.chars().map(fold_char).eq(pattern.iter().copied()) {
         score += 400;
     }
-    Some(score.max(1) as u32)
+    Some((score.max(1) as u32, ranges))
+}
+
+fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
+    fuzzy_positions(name, pattern).map(|(score, _)| score)
 }
 
 /// 在一个条目的拼音首字母串里匹配查询词。
@@ -1002,22 +1014,72 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
     outcome
 }
 
-/// Byte range of the best literal match of the query inside `text` (for highlighting).
-pub fn highlight_range(text: &str, q: &SearchQuery) -> Option<std::ops::Range<usize>> {
+/// Byte ranges of all query matches inside `text`, for GUI result highlighting.
+///
+/// Coverage by mode: Substr (every occurrence of every term), `re:` (regex
+/// matches), fuzzy (greedy subsequence positions; a contiguous substring match
+/// is preferred when one exists). Glob and pinyin have no literal character
+/// mapping in the display text and are skipped. Offsets are valid on `text`
+/// because the lowercase transform used for matching keeps byte alignment
+/// (see `push_lower_aligned`). Output is sorted, non-overlapping and always on
+/// char boundaries.
+pub fn highlight_ranges(text: &str, q: &SearchQuery) -> Vec<std::ops::Range<usize>> {
     let lower_text = lower(text);
-    let mut best: Option<(usize, usize)> = None;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for term in &q.terms {
-        if term.mode != Mode::Substr || term.text.is_empty() {
-            continue;
-        }
-        if let Some(pos) = memmem::find(lower_text.as_bytes(), term.text.as_bytes()) {
-            let end = pos + term.text.len();
-            if best.map(|(s, e)| e - s < end - pos).unwrap_or(true) {
-                best = Some((pos, end));
+        match term.mode {
+            Mode::Substr if !term.text.is_empty() => {
+                for pos in memmem::find_iter(lower_text.as_bytes(), term.text.as_bytes()) {
+                    ranges.push(pos..pos + term.text.len());
+                }
             }
+            Mode::Regex => {
+                if let Some(re) = &term.regex {
+                    for m in re.find_iter(&lower_text) {
+                        ranges.push(m.start()..m.end());
+                    }
+                }
+            }
+            Mode::Fuzzy if !term.chars.is_empty() => {
+                if let Some(pos) = memmem::find(lower_text.as_bytes(), term.text.as_bytes()) {
+                    ranges.push(pos..pos + term.text.len());
+                } else if let Some((_, spans)) = fuzzy_positions(text, &term.chars) {
+                    ranges.extend(spans);
+                }
+            }
+            _ => {}
         }
     }
-    best.map(|(s, e)| s..e)
+    merge_ranges(ranges)
+}
+
+/// Byte ranges of all `content:` word occurrences inside `text`, for
+/// highlighting the content-hit line preview in the GUI.
+pub fn content_ranges(text: &str, words: &[String]) -> Vec<std::ops::Range<usize>> {
+    let lower_text = lower(text);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for w in words {
+        if w.is_empty() {
+            continue;
+        }
+        for pos in memmem::find_iter(lower_text.as_bytes(), w.as_bytes()) {
+            ranges.push(pos..pos + w.len());
+        }
+    }
+    merge_ranges(ranges)
+}
+
+/// Sort by start position and merge overlapping or adjacent ranges.
+fn merge_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// Ordering helper for external rankings (higher score first).
@@ -1602,5 +1664,86 @@ mod tests {
         assert_eq!(parse("sort:bogus", false).sort, SortSpec::default());
         let out = search(&index, &parse("a sort:bogus", false));
         assert_eq!(names(&out), ["aaa.txt"]);
+    }
+
+    fn ranges(text: &str, raw: &str, fuzzy: bool) -> Vec<std::ops::Range<usize>> {
+        highlight_ranges(text, &parse(raw, fuzzy))
+    }
+
+    #[test]
+    fn highlight_substr_all_occurrences_and_terms() {
+        // 多次出现全部命中；区间按字节偏移。
+        assert_eq!(ranges("a-report-a", "report", false), vec![2..8]);
+        assert_eq!(
+            ranges("rep-report-rep", "rep", false),
+            vec![0..3, 4..7, 11..14]
+        );
+        // 多词条：每个词都高亮，输出有序。
+        assert_eq!(ranges("foo-bar", "bar foo", false), vec![0..3, 4..7]);
+        // 大小写不敏感：偏移对原文本有效。
+        assert_eq!(ranges("Report.pdf", "report", false), vec![0..6]);
+        // 无命中：空。
+        assert!(ranges("hello.txt", "world", false).is_empty());
+        // 无词条（纯过滤查询）：空。
+        assert!(ranges("hello.txt", "ext:txt", false).is_empty());
+    }
+
+    #[test]
+    fn highlight_regex_matches() {
+        // `re:` 大小写不敏感正则，全部匹配。
+        assert_eq!(ranges("Report2024.docx", "re:202\\d", false), vec![6..10]);
+        assert_eq!(ranges("abc12def34", r"re:\d+", false), vec![3..5, 8..10]);
+        // 正则与子串词条并存。
+        assert_eq!(
+            ranges("x_abc_123", "abc re:1(2|3)", false),
+            vec![2..5, 6..8]
+        );
+    }
+
+    #[test]
+    fn highlight_fuzzy_positions() {
+        // 非模糊查询时 fuzzy 通道不参与。
+        assert!(ranges("report.txt", "rpt", false).is_empty());
+        // 模糊查询：子序列字符高亮（r@0 p@2 t@5）。
+        assert_eq!(ranges("report.txt", "rpt", true), vec![0..1, 2..3, 5..6]);
+        // 连续子串时优先整体高亮，而不是散点。
+        assert_eq!(ranges("report.txt", "port", true), vec![2..6]);
+        // 中文模糊：字符级偏移落在多字节字符边界上（季@0..3 总@6..9）。
+        assert_eq!(
+            ranges("季度总结.docx", "季总", true),
+            vec![0..3, 6..9]
+        );
+        // 模糊词在名称中不存在（只经路径命中）：不高亮。
+        assert!(ranges("main.rs", "xyz", true).is_empty());
+    }
+
+    #[test]
+    fn highlight_merges_overlaps() {
+        // 相邻/重叠区间合并：regex `a|abc` 与 substr 交叉。
+        assert_eq!(ranges("abcab", "ab re:a|abc", false), vec![0..2, 3..5]);
+    }
+
+    #[test]
+    fn highlight_glob_and_pinyin_skipped() {
+        // glob 与拼音模式没有字面映射，不高亮。
+        assert!(ranges("main.rs", "*.rs", false).is_empty());
+        assert!(ranges("项目计划.txt", "py:xmjh", false).is_empty());
+    }
+
+    #[test]
+    fn content_ranges_words() {
+        let words = vec!["hello".to_string(), "世界".to_string()];
+        // 多词多出现，合并排序；偏移对原文有效（中文 3 字节）。
+        assert_eq!(
+            content_ranges("say hello, 世界! hello 世界", &words),
+            vec![4..9, 11..17, 19..24, 25..31]
+        );
+        // 空词表：空。
+        assert!(content_ranges("anything", &[]).is_empty());
+        // 大小写不敏感。
+        assert_eq!(
+            content_ranges("Hello HELLO", &["hello".to_string()]),
+            vec![0..5, 6..11]
+        );
     }
 }
