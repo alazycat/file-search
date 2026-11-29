@@ -63,7 +63,7 @@ cargo build --release
 程序界面顶部会在普通权限下提示「以管理员身份重启」，点击后弹出 UAC 并重启进程；
 也可以在「设置」里开关 `使用 NTFS MFT 快速索引`。如果 MFT 打开失败（非 NTFS 卷、权限不足等），会自动回退到目录遍历，并在状态栏说明原因。
 
-快照采用「全量基座 + 增量日志」两层结构（`src/store.rs`）：
+快照采用「全量基座 + 增量日志」两层结构（`crates/core/src/store.rs`）：
 
 - 基座 `index.bin`：zstd 压缩的完整快照，带 `snapshot_id`；写新基座后自动删除旧增量。
 - 增量 `index.delta`：追加式的块日志，每块包含 `base snapshot_id`、新的 USN 标记和一组
@@ -212,21 +212,30 @@ MFT 路径使用 [`mft`](https://github.com/omerbenamram/mft)（MIT/Apache-2.0�
 
 ## 架构
 
+Workspace 布局（参考 codex-rs 的分层风格：按领域拆 crate、依赖单向、薄二进制入口、
+`[workspace.dependencies]` 集中管理版本）：
+
 ```
-src/
-├── index.rs     内存索引：路径 arena + 条目数组 + 并行目录遍历
-├── fast.rs      NTFS MFT 快速索引、卷信息 ioctl、USN 新鲜度校验
-├── usn.rs       USN 日志读取（V2/V3 记录解析、FRN、缓存写入识别）
-├── query.rs     查询解析、过滤、并行匹配、打分排序
-├── service.rs   后台扫描/缓存安装/搜索结果入口/重建调度
-├── watch.rs     notify 文件监听 + 350ms 批量去抖
-├── store.rs     配置、zstd 快照（v6：FRN/USN 标记）与增量日志（base + delta）
-├── platform.rs  Windows API：固定磁盘、ShellExecuteW、UAC 提权、资源管理器定位
-├── clean/       磁盘清理：junk 规则、目录测量、大文件/目录聚合、软件占用、安全删除
-├── util.rs      数字/大小/时间本地化格式化
-├── gui.rs       egui/eframe 界面
-└── bin/         gui.rs、cli.rs 两个入口
+crates/
+├── util/       file-search-util      数字/大小/时间本地化格式化
+├── platform/   file-search-platform  Windows API：固定磁盘、ShellExecuteW、UAC 提权、资源管理器定位
+├── core/       file-search-core      索引引擎（lib: fs_core）
+│   ├── index     内存索引：路径 arena + 条目数组 + 并行目录遍历
+│   ├── fast      NTFS MFT 快速索引、卷信息 ioctl、USN 新鲜度校验
+│   ├── usn       USN 日志读取（V2/V3 记录解析、FRN、缓存写入识别）
+│   ├── query     查询解析、过滤、并行匹配、打分排序
+│   ├── store     配置、zstd 快照（v6：FRN/USN 标记）与增量日志（base + delta）
+│   └── pinyin    拼音首字母生成
+├── service/    file-search-service   编排层（lib: fs_service）：后台扫描/缓存安装/重建调度；
+│                                     watch=notify 监听 + 350ms 批量去抖。repaint 通过
+│                                     RepaintFn 回调注入，编排层不依赖 GUI 框架
+├── clean/      file-search-clean     磁盘清理：junk 规则、目录测量、大文件/目录聚合、软件占用、安全删除
+├── gui/        file-search-gui       egui/eframe 界面（bin: file-search）
+└── cli/        file-search-cli       命令行入口（bin: fsearch）
 ```
+
+依赖方向：util/platform ← core ← service ← gui/cli；clean 只依赖 core/util/platform。
+二进制入口极薄：gui 的 main 仅 6 行，cli 只做参数解析与调度。
 
 数据流（管理员模式）：
 
@@ -240,7 +249,7 @@ src/
                                                             文件事件批量应用
 ```
 
-MFT 关键实现（`src/fast.rs`）：
+MFT 关键实现（`crates/core/src/fast.rs`）：
 
 - **直接读原始卷**：Windows 即使对管理员也拒绝按名字打开 `C:\$MFT`（access denied），所以用 `\\.\C:` 卷句柄读取
 - 先读 `$MFT` 记录 0，解析其 `$DATA` 属性的数据运行（data runs）得到 MFT 的分段布局；再实现一个 `Read + Seek` 的 `MftStream` 按逻辑偏移映射到卷偏移

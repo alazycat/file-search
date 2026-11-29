@@ -18,6 +18,7 @@
 | ✅ | 拼音首字母搜索（含 GUI 状态栏提示） | 中文用户高频刚需 | 已完成 |
 | P1 | 内容搜索 `content:` / `grep:` | 从「找文件」升级到「找内容」 | 3–4 天 |
 | P1 | 正则 / 时间过滤 / 排序 / 分组 | 搜索表达力 | 2–3 天 |
+| ✅ | Workspace 化重构（参考 codex-rs 架构） | 可维护性：分层 crate、依赖单向 | 已完成 |
 | P2 | 文件图标与匹配高亮 | 观感与可读性 | 2–3 天 |
 | P2 | 全局热键 + 托盘 + 开机自启 | 常驻工具形态 | 2 天 |
 | P2 | 预览面板 / 多标签 / 拖放 | 交互效率 | 2–4 天 |
@@ -127,4 +128,35 @@
 拼音与子串双命中并存；`pinyin_mode` 三态推断（glob/模糊/过滤器 token 不触发、Forced 优先）。
 
 已知限制：拼音仅覆盖文件名不含目录路径；模糊匹配模式下无拼音通道。
+
+### 6. Workspace 化重构（已完成）
+
+目标：参考 codex-rs 的 workspace 架构，把单 crate 拆成分层 crate，依赖单向、行为零变化。
+
+布局（7 个成员 crate，`crates/` 目录）：
+
+- `file-search-util`（`fs_util`）/ `file-search-platform`（`fs_platform`）：共享叶子。
+- `file-search-core`（`fs_core`）：index + fast + usn + store + pinyin + query，索引引擎。
+- `file-search-service`（`fs_service`）：service + watch 编排层。
+- `file-search-clean`（`fs_clean`）：磁盘清理分析。
+- `file-search-gui`（bin `file-search`）/ `file-search-cli`（bin `fsearch`）：薄入口，名字不变。
+
+codex-rs 借鉴点（`D:\rust_code\codex-main\codex-rs\Cargo.toml`）：
+
+- `[workspace.package]` 统一 version/edition/license 继承；`[workspace.dependencies]`
+  集中钉住全部外部依赖版本；`[profile.*]` 集中在 workspace 根；成员 Cargo.toml 极薄。
+- 平台依赖（winreg/windows-sys）不进 workspace.dependencies，由各成员在
+  `[target.'cfg(windows)'.dependencies]` 自行声明（codex 的 protocol crate 同款做法）。
+- 未引入 `[workspace.lints]` clippy 严格规则（unwrap_used/expect_used 等），留作后续独立提交。
+
+关键解耦（拆 crate 时暴露并修复的分层违例）：
+
+- **watch → service 环**：watch.rs 曾反向依赖 `service::IndexStore`；并入 service crate 后消解。
+- **service 层依赖 eframe**：service.rs/watch.rs 的签名曾携带
+  `Option<eframe::egui::Context>` 做跨线程 repaint。改为 `RepaintFn = Option<Arc<dyn Fn() + Send + Sync>>`
+  回调，GUI 侧传 `|| ctx.request_repaint()`，编排层不再依赖任何 GUI 框架。
+
+验证：`cargo check --workspace --all-targets` 零错误零警告；除已知的 Windows TEMP 目录
+竞争测试（code 145，pre-existing，与本次无关）外全部测试通过；release 构建成功。
+快照格式（v6）、查询语义、测试断言零变化。
 

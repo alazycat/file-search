@@ -1,0 +1,32 @@
+[package]
+name = "file-search-core"
+description = "Index engine: MFT/USN fast indexing, snapshot store, query matching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "fs_core"
+
+[dependencies]
+file-search-platform = { workspace = true }
+memchr = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+mft = { workspace = true }
+pinyin = { workspace = true }
+zstd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }

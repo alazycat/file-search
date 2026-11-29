@@ -4,10 +4,11 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use file_search::fast;
-use file_search::index::{self, BuildOptions, IndexSource};
-use file_search::query::{self, Kind};
-use file_search::{store, util};
+use fs_core::fast;
+use fs_core::index::{self, BuildOptions, IndexSource};
+use fs_core::query::{self, Kind};
+use fs_core::store;
+use fs_util as util;
 
 const USAGE: &str = "\
 fsearch — 快速文件搜索 (Windows)
@@ -121,7 +122,7 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode, String> {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() >= 2 && argv[1] == "clean" {
-        return file_search::clean::cli::run(&argv[2..]).map(|()| ExitCode::SUCCESS);
+        return fs_clean::cli::run(&argv[2..]).map(|()| ExitCode::SUCCESS);
     }
     let args = parse_args()?;
     if args.diag {

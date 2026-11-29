@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use file_search::index::{self, BuildOptions, FLAG_DIR, Index};
-use file_search::query::{self, Kind};
-use file_search::service::IndexStore;
-use file_search::store::Config;
-use file_search::watch;
+use fs_core::index::{self, BuildOptions, FLAG_DIR, Index};
+use fs_core::query::{self, Kind};
+use fs_core::store::Config;
+use fs_service::service::IndexStore;
+use fs_service::watch;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fs-it-{tag}-{}", std::process::id()));
@@ -118,11 +118,11 @@ fn cache_roundtrip_preserves_results() {
     let index = build(&dir);
 
     let path = dir.join("index.bin");
-    let id = file_search::store::new_snapshot_id();
-    file_search::store::save_index(&index, &path, id).unwrap();
-    let loaded = file_search::store::load_index(&path).unwrap();
+    let id = fs_core::store::new_snapshot_id();
+    fs_core::store::save_index(&index, &path, id).unwrap();
+    let loaded = fs_core::store::load_index(&path).unwrap();
     assert_eq!(loaded.len(), index.len());
-    assert!(file_search::store::snapshot_matches(
+    assert!(fs_core::store::snapshot_matches(
         &loaded,
         std::slice::from_ref(&dir)
     ));

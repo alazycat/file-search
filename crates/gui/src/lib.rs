@@ -11,13 +11,13 @@ use eframe::egui::{
     Margin, Modifiers, RichText, ScrollArea, Sense, TextEdit, TextStyle, UiBuilder, Vec2,
 };
 
-use crate::clean::{self, CleanReport, Safety, ScanOptions, delete::DeleteMode};
-use crate::index::IndexSource;
-use crate::platform;
-use crate::query::{self, Kind, PinyinMode, SearchOutcome};
-use crate::service::{self, IndexStore, Phase};
-use crate::store::{self, Config};
-use crate::util;
+use fs_clean::{self as clean, CleanReport, Safety, ScanOptions, delete::DeleteMode};
+use fs_core::index::IndexSource;
+use fs_platform as platform;
+use fs_core::query::{self, Kind, PinyinMode, SearchOutcome};
+use fs_service::service::{self, IndexStore, Phase};
+use fs_core::store::{self, Config};
+use fs_util as util;
 
 const BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e);
 const PANEL: Color32 = Color32::from_rgb(0x28, 0x28, 0x28);
@@ -63,10 +63,16 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            service::scan::start(store.clone(), Some(cc.egui_ctx.clone()));
+            service::scan::start(store.clone(), repaint_for(&cc.egui_ctx));
             Ok(Box::new(SearchApp::new(store)))
         }),
     )
+}
+
+/// 编排层不依赖 GUI 框架：把 egui Context 包装成通用 repaint 回调。
+fn repaint_for(ctx: &egui::Context) -> service::RepaintFn {
+    let ctx = ctx.clone();
+    Some(Arc::new(move || ctx.request_repaint()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,7 +341,7 @@ impl SearchApp {
                         let busy = self.store.is_busy();
                         let button = egui::Button::new(RichText::new("重建索引").color(TEXT));
                         if ui.add_enabled(!busy, button).clicked() {
-                            self.store.rebuild(Some(ui.ctx().clone()));
+                            self.store.rebuild(repaint_for(ui.ctx()));
                             self.toast = Some(("正在重建索引…".into(), Instant::now()));
                         }
                         if busy {
@@ -500,7 +506,7 @@ impl SearchApp {
         if let Err(err) = config.save() {
             self.toast = Some((format!("配置保存失败: {err}"), Instant::now()));
         }
-        self.store.rebuild(Some(ctx.clone()));
+        self.store.rebuild(repaint_for(&ctx));
         self.show_settings = false;
         self.toast = Some(("已开始重建索引".into(), Instant::now()));
     }

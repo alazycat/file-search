@@ -8,11 +8,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::fast;
-use crate::index::{self, Index, IndexSource};
-use crate::query::{self, SearchOutcome, SearchQuery};
-use crate::store::{self, Config};
+use fs_core::fast;
+use fs_core::index::{self, Index, IndexSource};
+use fs_core::query::{self, SearchOutcome, SearchQuery};
+use fs_core::store::{self, Config};
 use crate::watch;
+
+/// UI repaint callback. The orchestration layer must not depend on any GUI
+/// framework; the GUI passes `Arc::new(|| ctx.request_repaint())`.
+pub type RepaintFn = Option<Arc<dyn Fn() + Send + Sync>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Phase {
@@ -119,12 +123,7 @@ impl IndexStore {
     }
 
     /// Apply a debounced batch of filesystem changes.
-    pub fn apply_updates(
-        &self,
-        added: Vec<PathBuf>,
-        removed: Vec<PathBuf>,
-        ctx: Option<&eframe::egui::Context>,
-    ) {
+    pub fn apply_updates(&self, added: Vec<PathBuf>, removed: Vec<PathBuf>, repaint: &RepaintFn) {
         if added.is_empty() && removed.is_empty() {
             return;
         }
@@ -132,12 +131,12 @@ impl IndexStore {
         if !removed.is_empty() {
             let removed: Vec<String> = removed
                 .iter()
-                .map(|p| crate::index::normalize_path_str(&p.to_string_lossy()))
+                .map(|p| fs_core::index::normalize_path_str(&p.to_string_lossy()))
                 .collect();
             index.remove_paths(&removed);
         }
         for path in &added {
-            let text = crate::index::normalize_path_str(&path.to_string_lossy());
+            let text = fs_core::index::normalize_path_str(&path.to_string_lossy());
             match std::fs::metadata(path) {
                 Ok(md) => {
                     let is_dir = md.is_dir();
@@ -170,21 +169,21 @@ impl IndexStore {
             stats.update_batches = stats.update_batches.saturating_add(1);
         }
         self.generation.fetch_add(1, Ordering::Relaxed);
-        if let Some(ctx) = ctx {
-            ctx.request_repaint();
+        if let Some(repaint) = repaint {
+            repaint();
         }
     }
 
     pub fn start_watching(
         self: &Arc<Self>,
         roots: Vec<PathBuf>,
-        ctx: Option<eframe::egui::Context>,
+        repaint: RepaintFn,
     ) {
         self.stop_watching();
         if roots.is_empty() {
             return;
         }
-        match watch::start(self.clone(), roots, ctx) {
+        match watch::start(self.clone(), roots, repaint) {
             Ok(watcher) => {
                 self.watchers.lock().push(watcher);
                 self.stats.write().watching = true;
@@ -203,14 +202,14 @@ impl IndexStore {
     }
 
     /// Kick off a background rebuild (used by "重建索引" and settings changes).
-    pub fn rebuild(self: &Arc<Self>, ctx: Option<eframe::egui::Context>) {
+    pub fn rebuild(self: &Arc<Self>, repaint: RepaintFn) {
         if self.busy.swap(true, Ordering::SeqCst) {
             return;
         }
         let store = self.clone();
         std::thread::spawn(move || {
             store.stop_watching();
-            scan::scan_and_install(&store, ctx.clone(), true);
+            scan::scan_and_install(&store, repaint.clone(), true);
             store.busy.store(false, Ordering::SeqCst);
         });
     }
@@ -224,17 +223,17 @@ pub mod scan {
     use super::*;
 
     /// Load the cached snapshot (instant results), then scan in the background.
-    pub fn start(store: Arc<IndexStore>, ctx: Option<eframe::egui::Context>) {
+    pub fn start(store: Arc<IndexStore>, repaint: RepaintFn) {
         store.busy.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            scan_and_install(&store, ctx, false);
+            scan_and_install(&store, repaint, false);
             store.busy.store(false, Ordering::SeqCst);
         });
     }
 
     pub(super) fn scan_and_install(
         store: &Arc<IndexStore>,
-        ctx: Option<eframe::egui::Context>,
+        repaint: RepaintFn,
         reindex: bool,
     ) {
         let cfg = store.config_snapshot();
@@ -254,7 +253,7 @@ pub mod scan {
                 status.phase = Phase::Loading;
                 status.message = "正在加载索引缓存…".into();
             }
-            repaint(&ctx);
+            call_repaint(&repaint);
             let cached = match store::load_snapshot(&store::cache_index_path()) {
                 Ok(cached) if store::snapshot_matches(&cached, &roots) && !cached.is_empty() => {
                     Some(cached)
@@ -282,8 +281,8 @@ pub mod scan {
                                     format!("已加载 {n} 项缓存，USN 日志显示无变化，跳过扫描");
                             }
                             store.stats.write().journal_fresh = true;
-                            store.start_watching(roots, ctx.clone());
-                            repaint(&ctx);
+                            store.start_watching(roots, repaint.clone());
+                            call_repaint(&repaint);
                             return;
                         }
                         Ok(Some(outcome)) => {
@@ -304,14 +303,14 @@ pub mod scan {
                                 );
                             }
                             store.stats.write().journal_fresh = true;
-                            store.start_watching(roots, ctx.clone());
-                            repaint(&ctx);
+                            store.start_watching(roots, repaint.clone());
+                            call_repaint(&repaint);
                             // Persist only the changes (a delta block is a few KB,
                             // versus a full multi-second snapshot rewrite).
                             if cfg.use_cache {
                                 persist_changes(store, &outcome.ops);
                             }
-                            repaint(&ctx);
+                            call_repaint(&repaint);
                             return;
                         }
                         Err(reason) => replay_note = Some(reason),
@@ -327,7 +326,7 @@ pub mod scan {
                     None => format!("已从缓存加载 {n} 项，正在后台校验…"),
                 };
                 drop(status);
-                repaint(&ctx);
+                call_repaint(&repaint);
             }
         }
 
@@ -343,12 +342,12 @@ pub mod scan {
                 "正在扫描磁盘…".into()
             };
         }
-        repaint(&ctx);
+        call_repaint(&repaint);
 
         let started = Instant::now();
         let mut last_report = Instant::now();
         let progress_store = store.clone();
-        let progress_ctx = ctx.clone();
+        let progress_repaint = repaint.clone();
         let mut progress = move |scanned: usize| {
             if last_report.elapsed() < Duration::from_millis(150) {
                 return;
@@ -358,8 +357,8 @@ pub mod scan {
             status.scanned = scanned;
             status.elapsed = started.elapsed();
             drop(status);
-            if let Some(ctx) = &progress_ctx {
-                ctx.request_repaint();
+            if let Some(repaint) = &progress_repaint {
+                repaint();
             }
         };
 
@@ -412,17 +411,17 @@ pub mod scan {
             }
             status.message = message;
         }
-        repaint(&ctx);
+        call_repaint(&repaint);
 
         // Start watching before the (potentially multi-second) snapshot write so
         // changes made meanwhile are not lost for this session.
-        store.start_watching(roots, ctx.clone());
+        store.start_watching(roots, repaint.clone());
 
         if cfg.use_cache {
             persist_snapshot(store);
         }
 
-        repaint(&ctx);
+        call_repaint(&repaint);
     }
 
     /// Append a delta block, falling back to a full snapshot when the log has
@@ -437,7 +436,7 @@ pub mod scan {
             Ok(store::DeltaOutcome::Appended { bytes }) => {
                 store.status.write().message = format!(
                     "索引变更已增量保存（{} 字节），下次启动直接回放",
-                    crate::util::thousands(bytes as usize)
+                    fs_util::thousands(bytes as usize)
                 );
             }
             Ok(store::DeltaOutcome::NeedsFullSave) => persist_snapshot(store),
@@ -465,9 +464,9 @@ pub mod scan {
         }
     }
 
-    fn repaint(ctx: &Option<eframe::egui::Context>) {
-        if let Some(ctx) = ctx {
-            ctx.request_repaint();
+    fn call_repaint(f: &RepaintFn) {
+        if let Some(repaint) = f {
+            repaint();
         }
     }
 }

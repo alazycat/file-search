@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::index::{FLAG_DIR, Index, push_lower_aligned};
-use crate::platform;
+use fs_platform as platform;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"FIDX2\0\0\0";
 const SNAPSHOT_VERSION: u32 = 6;

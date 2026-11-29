@@ -1,0 +1,26 @@
+[package]
+name = "file-search-clean"
+description = "Read-only disk cleanup analysis (junk, large files, app usage)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "fs_clean"
+
+[dependencies]
+file-search-core = { workspace = true }
+file-search-util = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+file-search-platform = { workspace = true }
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+] }

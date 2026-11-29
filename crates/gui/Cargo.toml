@@ -1,0 +1,21 @@
+[package]
+name = "file-search-gui"
+description = "Desktop UI for the file-search tool (egui/eframe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "fs_gui"
+
+[[bin]]
+name = "file-search"
+path = "src/main.rs"
+
+[dependencies]
+file-search-core = { workspace = true }
+file-search-service = { workspace = true }
+file-search-clean = { workspace = true }
+file-search-platform = { workspace = true }
+file-search-util = { workspace = true }
+eframe = { workspace = true }

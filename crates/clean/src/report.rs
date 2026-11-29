@@ -1,6 +1,6 @@
 //! Rendering a [`CleanReport`] as text (CLI) or JSON (GUI/scripts).
 
-use crate::util::{human_duration, human_size, thousands};
+use fs_util::{human_duration, human_size, thousands};
 
 use super::{CleanReport, Safety};
 
@@ -99,7 +99,7 @@ pub fn text(report: &CleanReport) -> String {
             out.push_str(&format!(
                 "  {:>9}  {:<16} {}\n",
                 human_size(file.bytes),
-                crate::util::format_unix_time(file.mtime),
+                fs_util::format_unix_time(file.mtime),
                 file.path
             ));
         }

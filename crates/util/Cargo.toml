@@ -1,0 +1,15 @@
+[package]
+name = "file-search-util"
+description = "Formatting helpers shared across file-search crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "fs_util"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+] }

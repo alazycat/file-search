@@ -25,7 +25,7 @@ use crate::store::DeltaOp;
 
 /// Whether the MFT fast path can run in this process.
 pub fn available() -> bool {
-    cfg!(windows) && crate::platform::is_elevated()
+    cfg!(windows) && fs_platform::is_elevated()
 }
 
 pub struct FastBuild {
@@ -179,7 +179,7 @@ pub fn diagnose() -> Vec<String> {
     ));
     #[cfg(windows)]
     {
-        for drive in crate::platform::fixed_drives() {
+        for drive in fs_platform::fixed_drives() {
             let text = drive.to_string_lossy();
             let Some(volume) = text.chars().next() else {
                 continue;

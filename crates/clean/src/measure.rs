@@ -133,7 +133,7 @@ pub fn under(path: &str, prefix: &str) -> bool {
 }
 
 /// Sum sizes of all files under each prefix, in one parallel pass over the index.
-pub fn index_prefix_sizes(index: &crate::index::Index, prefixes: &[String]) -> Vec<(u64, u64)> {
+pub fn index_prefix_sizes(index: &fs_core::index::Index, prefixes: &[String]) -> Vec<(u64, u64)> {
     let len = index.entries_len();
     let mut totals = vec![(0u64, 0u64); prefixes.len()];
     if prefixes.is_empty() || len == 0 {
@@ -171,7 +171,7 @@ pub fn index_prefix_sizes(index: &crate::index::Index, prefixes: &[String]) -> V
     totals
 }
 
-pub fn index_prefix_size(index: &crate::index::Index, prefix: &str) -> (u64, u64) {
+pub fn index_prefix_size(index: &fs_core::index::Index, prefix: &str) -> (u64, u64) {
     index_prefix_sizes(index, &[norm_prefix(prefix)])[0]
 }
 

@@ -1,24 +1,30 @@
-[package]
-name = "file-search"
+[workspace]
+resolver = "2"
+members = [
+    "crates/util",
+    "crates/platform",
+    "crates/core",
+    "crates/service",
+    "crates/clean",
+    "crates/gui",
+    "crates/cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Fast local file search for Windows 11"
 license = "MIT"
 
-[lib]
-name = "file_search"
-path = "src/lib.rs"
+[workspace.dependencies]
+# Internal crates.
+file-search-util = { path = "crates/util" }
+file-search-platform = { path = "crates/platform" }
+file-search-core = { path = "crates/core" }
+file-search-service = { path = "crates/service" }
+file-search-clean = { path = "crates/clean" }
+file-search-gui = { path = "crates/gui" }
 
-[[bin]]
-name = "file-search"
-path = "src/bin/gui.rs"
-
-[[bin]]
-name = "fsearch"
-path = "src/bin/cli.rs"
-
-[dependencies]
-mft = { version = "0.10", default-features = false }
+# External dependencies — versions are pinned once here.
 memchr = "2"
 notify = "9"
 parking_lot = "0.13"
@@ -26,6 +32,7 @@ rayon = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+mft = { version = "0.10", default-features = false }
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 zstd = "0.14"
 eframe = { version = "0.37", default-features = false, features = [
@@ -35,21 +42,6 @@ eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "links",
     "system_fonts",
-] }
-
-[target.'cfg(windows)'.dependencies]
-winreg = "0.56"
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Ioctl",
-    "Win32_System_IO",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

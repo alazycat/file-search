@@ -135,7 +135,7 @@ impl CleanReport {
 }
 
 /// Run the whole analysis. `index` may be empty (junk-only mode).
-pub fn scan(index: &crate::index::Index, opts: &ScanOptions) -> CleanReport {
+pub fn scan(index: &fs_core::index::Index, opts: &ScanOptions) -> CleanReport {
     let started = std::time::Instant::now();
     let mut report = CleanReport {
         index_entries: index.len(),

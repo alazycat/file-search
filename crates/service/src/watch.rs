@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::service::IndexStore;
+use crate::service::{IndexStore, RepaintFn};
 
 /// Coalesce bursts of filesystem events (builds, extractions) into one update.
 const DEBOUNCE: Duration = Duration::from_millis(350);
@@ -19,7 +19,7 @@ pub type WatchHandle = RecommendedWatcher;
 pub fn start(
     store: Arc<IndexStore>,
     roots: Vec<PathBuf>,
-    ctx: Option<eframe::egui::Context>,
+    repaint: RepaintFn,
 ) -> notify::Result<WatchHandle> {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |res| {
@@ -37,14 +37,14 @@ pub fn start(
         return Err(notify::Error::generic("no directory could be watched"));
     }
 
-    std::thread::spawn(move || run(store, rx, ctx));
+    std::thread::spawn(move || run(store, rx, repaint));
     Ok(watcher)
 }
 
 fn run(
     store: Arc<IndexStore>,
     rx: mpsc::Receiver<notify::Result<Event>>,
-    ctx: Option<eframe::egui::Context>,
+    repaint: RepaintFn,
 ) {
     let mut added: HashSet<PathBuf> = HashSet::new();
     let mut removed: HashSet<PathBuf> = HashSet::new();
@@ -72,7 +72,7 @@ fn run(
         if !added.is_empty() || !removed.is_empty() {
             let added: Vec<PathBuf> = added.drain().collect();
             let removed: Vec<PathBuf> = removed.drain().collect();
-            store.apply_updates(added, removed, ctx.as_ref());
+            store.apply_updates(added, removed, &repaint);
         }
     }
 }

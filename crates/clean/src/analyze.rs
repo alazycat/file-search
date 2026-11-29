@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-use crate::index::Index;
+use fs_core::index::Index;
 
 use super::measure::{norm_prefix, under};
 
@@ -196,7 +196,7 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{FLAG_DIR, Index};
+    use fs_core::index::{FLAG_DIR, Index};
 
     fn sample() -> Index {
         let mut index = Index::new();

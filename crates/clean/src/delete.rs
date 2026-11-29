@@ -350,7 +350,7 @@ fn empty_recycle_bin() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clean::Category;
+    use crate::Category;
 
     fn hit(id: &str, safety: Safety, paths: Vec<String>, bytes: u64) -> JunkHit {
         JunkHit {

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use crate::index::Index;
+use fs_core::index::Index;
 
 use super::measure::{index_prefix_sizes, norm_prefix};
 

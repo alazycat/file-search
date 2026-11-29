@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::fast;
-use crate::index::{self, BuildOptions, Index};
-use crate::platform;
+use fs_core::fast;
+use fs_core::index::{self, BuildOptions, Index};
+use fs_platform as platform;
 
 use super::{CleanReport, ScanOptions, report};
 
@@ -124,7 +124,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_delete(result: &CleanReport, opts: &Options) -> Result<(), String> {
-    use crate::util::human_size;
+    use fs_util::human_size;
 
     let only = if opts.only.is_empty() {
         None
@@ -185,8 +185,8 @@ fn run_delete(result: &CleanReport, opts: &Options) -> Result<(), String> {
     let outcome = super::delete::execute(&plan, mode);
     println!(
         "完成：{} 个文件，{} 个目录，释放 {}；失败 {} 个",
-        crate::util::thousands(outcome.files as usize),
-        crate::util::thousands(outcome.dirs as usize),
+        fs_util::thousands(outcome.files as usize),
+        fs_util::thousands(outcome.dirs as usize),
         human_size(outcome.bytes),
         outcome.errors
     );
@@ -278,7 +278,7 @@ fn build_index(roots: &[PathBuf], opts: &Options) -> Result<(Index, String), Str
     let mut progress = |count: usize| {
         if count >= last_report + 500_000 {
             last_report = count;
-            eprintln!("  已索引 {} 项…", crate::util::thousands(count));
+            eprintln!("  已索引 {} 项…", fs_util::thousands(count));
         }
     };
 
