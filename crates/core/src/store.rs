@@ -32,6 +32,8 @@ pub struct Config {
     /// Parse the NTFS MFT for whole-volume indexing (~1 s instead of ~10 s).
     /// Requires administrator rights; falls back to a directory walk.
     pub use_mft: bool,
+    /// Whether the search result preview panel is shown.
+    pub preview_visible: bool,
 }
 
 impl Default for Config {
@@ -48,6 +50,7 @@ impl Default for Config {
             window_size: None,
             use_cache: true,
             use_mft: true,
+            preview_visible: false,
         }
     }
 }

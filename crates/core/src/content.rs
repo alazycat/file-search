@@ -116,6 +116,19 @@ pub fn find_in_file(
     Some(extract_line(&text, earliest.unwrap()))
 }
 
+/// 读取文件头部文本供预览面板展示：最多 `max_bytes` 字节，解码规则与内容
+/// 搜索一致（UTF-8 BOM → UTF-16 BOM → UTF-8 → GBK lossy），二进制或读取
+/// 失败返回 None。截断处的 UTF-8 多字节序列会按 replacement char 处理。
+pub fn read_text_preview(path: &str, max_bytes: u64) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut raw = Vec::with_capacity(64 * 1024);
+    file.take(max_bytes).read_to_end(&mut raw).ok()?;
+    decode(&raw).map(|t| t.into_owned())
+}
+
 fn read_capped(path: &str) -> Option<Vec<u8>> {
     let file = File::open(path).ok()?;
     let mut raw = Vec::with_capacity(64 * 1024);
@@ -353,5 +366,37 @@ mod tests {
         let budget = Budget::new(1 << 30, Duration::from_secs(0));
         assert!(find_in_file(&path, 100, &["needle".to_string()], &budget).is_none());
         assert!(budget.truncated());
+    }
+
+    #[test]
+    fn text_preview_decodes_common_encodings() {
+        let dir = TempDir::new("preview");
+        assert_eq!(
+            read_text_preview(&dir.write("u8.txt", "hello 世界".as_bytes()), 4096).as_deref(),
+            Some("hello 世界")
+        );
+        // UTF-16 需带 BOM（无 BOM 时按 NUL/GBK 启发式处理）。
+        let mut u16b = vec![0xFF, 0xFE];
+        u16b.extend(utf16_le("宽字符"));
+        assert_eq!(
+            read_text_preview(&dir.write("u16.txt", &u16b), 4096).as_deref(),
+            Some("宽字符")
+        );
+        // GBK：中文两字节编码（lossy 回退）。
+        let gbk: Vec<u8> = vec![0xD6, 0xD0, 0xCE, 0xC4]; // “中文”
+        assert_eq!(
+            read_text_preview(&dir.write("g.txt", &gbk), 4096).as_deref(),
+            Some("中文")
+        );
+    }
+
+    #[test]
+    fn text_preview_rejects_binary_and_missing() {
+        let dir = TempDir::new("preview-bin");
+        let bin: Vec<u8> = std::iter::once(0u8).chain(b"PK\x03\x04".iter().copied()).collect();
+        assert_eq!(read_text_preview(&dir.write("a.bin", &bin), 4096), None);
+        assert_eq!(read_text_preview("Z:\\definitely\\missing.txt", 4096), None);
+        assert_eq!(read_text_preview(&dir.write("empty.txt", b""), 4096).as_deref(), Some(""));
+        assert_eq!(read_text_preview(&dir.write("b.txt", b"abc"), 0), None);
     }
 }

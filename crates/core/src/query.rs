@@ -159,6 +159,37 @@ fn normalize_seps(s: &str) -> String {
     s.replace('/', "\\")
 }
 
+/// 按空白切分查询词，双引号内的空白不切分。
+///
+/// Windows 文件名不允许包含 `"`，引号只用于把含空格的路径/短语黏成一个词
+/// （如 `in:"D:\My Files"`、`content:"hello world"`）；词两端的引号由解析侧
+/// `trim_matches` 剥掉。引号不配对时剩余部分整体作为一个词。GUI 的拖入
+/// 处理也用它拆分现有查询词（避免破坏带引号的 token）。
+pub fn split_tokens(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_quote = false;
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            ' ' | '\t' if !in_quote => {
+                if let Some(s) = start.take() {
+                    out.push(&raw[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push(&raw[s..]);
+    }
+    out
+}
+
 /// Parse a user query string.
 ///
 /// Supported filters:
@@ -179,8 +210,10 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
         ..Default::default()
     };
 
-    for raw_tok in raw.split_whitespace() {
-        let tok = raw_tok.trim_matches('"');
+    for raw_tok in split_tokens(raw) {
+        // Windows 文件名不允许包含引号，词内的引号一律视为「黏合语法」剥掉
+        // （覆盖 `in:"D:\My Files"` 这类前缀后接引号路径的写法）。
+        let tok = raw_tok.replace('"', "");
         if tok.is_empty() {
             continue;
         }
@@ -205,7 +238,7 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
             continue;
         }
 
-        match lower(tok).as_str() {
+        match lower(&tok).as_str() {
             "dir:" | "type:dir" | "type:folder" | "folder:" => {
                 q.kind = Kind::Dir;
                 continue;
@@ -229,7 +262,7 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
         }
 
         // 内容搜索词：`content:` / `grep:`（大小写均可，值统一小写）。
-        let low = lower(tok);
+        let low = lower(&tok);
         if let Some(v) = low.strip_prefix("content:").or_else(|| low.strip_prefix("grep:")) {
             if !v.is_empty() {
                 q.content.push(v.to_string());
@@ -287,7 +320,7 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
             continue;
         }
 
-        let text = lower(&normalize_seps(tok));
+        let text = lower(&normalize_seps(&tok));
         let glob = text.contains('*') || text.contains('?');
         // 显式前缀 `py:xm` → 强制 Pinyin 模式。
         let (text, mode) = if let Some(rest) = text.strip_prefix("py:") {
@@ -1745,5 +1778,27 @@ mod tests {
             content_ranges("Hello HELLO", &["hello".to_string()]),
             vec![0..5, 6..11]
         );
+    }
+
+    #[test]
+    fn split_tokens_quote_aware() {
+        assert_eq!(split_tokens("a b  c"), vec!["a", "b", "c"]);
+        // 引号内空白不切分。
+        assert_eq!(
+            split_tokens(r#"in:"D:\My Files" report"#),
+            vec![r#"in:"D:\My Files""#, "report"]
+        );
+        // 引号不配对：剩余整体一个词。
+        assert_eq!(split_tokens(r#"content:"multi word"#), vec![r#"content:"multi word"#]);
+        // 前缀后接引号路径，剥引号后完整。
+        let q = parse(r#"in:"D:\My Files" ext:pdf"#, false);
+        assert_eq!(q.under.as_deref(), Some(r#"d:\my files"#));
+        assert_eq!(q.exts, vec!["pdf"]);
+        // 带引号多词短语（此前 README 标注不支持）。
+        let q = parse(r#"content:"hello world""#, false);
+        assert_eq!(q.content, vec!["hello world"]);
+        // 空引号词被丢弃。
+        let q = parse(r#"abc "" def"#, false);
+        assert_eq!(q.terms.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["abc", "def"]);
     }
 }

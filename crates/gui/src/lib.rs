@@ -3,6 +3,7 @@
 //! Reimplemented on top of gpui-kit (GPUI + the GPUI Component library).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -19,12 +20,13 @@ use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, Sizable as _, Selectable as _, Size, Theme, ThemeMode,
     TitleBar, WindowExt as _,
 };
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    actions, div, hsla, px, relative, size, uniform_list, App, AnyWindowHandle, Bounds, ClickEvent,
-    ClipboardItem, Context, Entity, FontWeight, HighlightStyle, KeyBinding, Pixels, Render,
-    ScrollStrategy, SharedString, StyledText, TextStyle, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBounds, WindowOptions,
+    actions, div, hsla, img, px, relative, size, uniform_list, App, AnyWindowHandle, Bounds,
+    ClickEvent, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, KeyBinding, ObjectFit,
+    Pixels, Render, ScrollStrategy, SharedString, StyledText, TextStyle, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 
 use fs_clean::{self as clean, CleanReport, Safety, ScanOptions, delete::DeleteMode};
@@ -43,6 +45,29 @@ const DIM2_TEXT: gpui_kit::Hsla = hsla(0., 0., 0.45, 1.0);
 const SELECTED_BG: gpui_kit::Hsla = hsla(203. / 360., 0.79, 0.24, 1.0);
 /// 查询命中片段的高亮色（琥珀色，与目录色同一色相族，深底上醒目）。
 const MATCH_COLOR: gpui_kit::Hsla = hsla(48. / 360., 0.90, 0.62, 1.0);
+/// 预览面板读取文本的最大字节数。
+const PREVIEW_MAX_BYTES: u64 = 64 * 1024;
+
+/// 常见图片扩展名（预览面板用 img 元素渲染；svg 需矢量管线，不在此列）。
+/// 与 hit_icon 一致：空 stem（如 `.png` 隐藏文件）不参与分类。
+fn is_image_path(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico")
+    )
+}
+
+/// 含空白的词用引号包裹（core 的引号感知分词器会把引号剥掉）。
+fn quote_token(s: &str) -> String {
+    if s.chars().any(|c| c == ' ' || c == '\t') {
+        format!("\"{s}\"")
+    } else {
+        s.to_string()
+    }
+}
 
 actions!(
     fsearch,
@@ -56,6 +81,10 @@ actions!(
         RevealSelected,
         CopySelected,
         ClearQuery,
+        NewSessionTab,
+        CloseSessionTab,
+        NextSessionTab,
+        PrevSessionTab,
     ]
 );
 
@@ -87,6 +116,10 @@ pub fn run() {
                 KeyBinding::new("enter", OpenSelected, None),
                 KeyBinding::new(key("cmd-enter", "ctrl-enter"), RevealSelected, None),
                 KeyBinding::new("escape", ClearQuery, None),
+                KeyBinding::new(key("cmd-t", "ctrl-t"), NewSessionTab, None),
+                KeyBinding::new(key("cmd-w", "ctrl-w"), CloseSessionTab, None),
+                KeyBinding::new("ctrl-tab", NextSessionTab, None),
+                KeyBinding::new("shift-ctrl-tab", PrevSessionTab, None),
             ]);
 
             cx.on_window_closed(|cx, _window_id| {
@@ -192,6 +225,93 @@ enum GroupRow {
     Item(usize),
 }
 
+/// 一个搜索会话标签的完整状态：查询词、过滤、排序、分组与结果各自独立。
+struct SearchSession {
+    /// 会话唯一 id（跨关闭/新建稳定，供后台内容搜索回填定位）。
+    id: u64,
+    query_text: String,
+    outcome: SearchOutcome,
+    searched_for: String,
+    searched_kind: Kind,
+    searched_fuzzy: bool,
+    searched_pinyin: PinyinMode,
+    searched_content: bool,
+    searched_sort: SortSpec,
+    /// 本次结果对应的解析查询（供渲染时计算匹配高亮区间）。
+    searched_query: query::SearchQuery,
+    /// 无效正则提示（`re:` 编译失败被丢弃的模式）。
+    regex_errors: Vec<String>,
+    /// 内容搜索在后台线程执行中（完成后按 id 回填 outcome）。
+    content_pending: bool,
+    last_generation: u64,
+    kind_filter: Kind,
+    fuzzy: bool,
+    sort: SortSpec,
+    group_by: GroupBy,
+    /// 分组渲染的行序列（不分组时与 hits 一一对应）。
+    group_rows: Vec<GroupRow>,
+    /// 命中下标 → 视觉行号（分组时两者错开，供键盘导航滚动）。
+    row_of_hit: Vec<usize>,
+    selected: usize,
+    scroll_handle: UniformListScrollHandle,
+}
+
+impl SearchSession {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            query_text: String::new(),
+            outcome: SearchOutcome::default(),
+            searched_for: String::new(),
+            searched_kind: Kind::Any,
+            searched_fuzzy: false,
+            searched_pinyin: PinyinMode::Off,
+            searched_content: false,
+            searched_sort: SortSpec::default(),
+            searched_query: query::SearchQuery::default(),
+            regex_errors: Vec::new(),
+            content_pending: false,
+            last_generation: 0,
+            kind_filter: Kind::Any,
+            fuzzy: false,
+            sort: SortSpec::default(),
+            group_by: GroupBy::None,
+            group_rows: Vec::new(),
+            row_of_hit: Vec::new(),
+            selected: 0,
+            scroll_handle: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// 标签条标题：查询词前 16 个字符，空查询显示占位名。
+    fn label(&self) -> String {
+        let q = self.query_text.trim();
+        if q.is_empty() {
+            return "新标签".into();
+        }
+        let mut s: String = q.chars().take(16).collect();
+        if q.chars().count() > 16 {
+            s.push('…');
+        }
+        s
+    }
+
+    fn has_query(&self) -> bool {
+        !self.query_text.trim().is_empty()
+    }
+}
+
+/// 预览面板缓存：选中项变化时按 key 失效，文本在后台线程读取。
+struct PreviewState {
+    visible: bool,
+    /// (会话 id, 命中下标, 路径)；None = 无选中项。
+    key: Option<(u64, usize, String)>,
+    is_dir: bool,
+    is_image: bool,
+    /// 文本预览；None = 读取中/目录/图片；Some(Err) = 读取失败原因。
+    text: Option<Result<String, String>>,
+}
+
 #[derive(Default)]
 struct CleanState {
     report: Option<CleanReport>,
@@ -231,33 +351,14 @@ pub struct SearchApp {
     tab: Tab,
     clean: CleanState,
 
-    query_text: String,
-    outcome: SearchOutcome,
-    searched_for: String,
-    searched_kind: Kind,
-    searched_fuzzy: bool,
-    searched_pinyin: PinyinMode,
-    searched_content: bool,
-    searched_sort: SortSpec,
-    /// 本次结果对应的解析查询（供渲染时计算匹配高亮区间）。
-    searched_query: query::SearchQuery,
-    /// 无效正则提示（`re:` 编译失败被丢弃的模式）。
-    regex_errors: Vec<String>,
-    /// 内容搜索在后台线程执行中（完成后回填 outcome）。
-    content_pending: bool,
-    last_generation: u64,
+    /// 搜索会话标签（各标签独立查询与结果），`active` 为当前标签下标。
+    sessions: Vec<SearchSession>,
+    active: usize,
+    next_session_id: u64,
+    /// 预览面板（全局一份，跟随当前标签的选中项）。
+    preview: PreviewState,
 
-    kind_filter: Kind,
-    fuzzy: bool,
-    sort: SortSpec,
-    group_by: GroupBy,
-    /// 分组渲染的行序列（不分组时与 hits 一一对应）。
-    group_rows: Vec<GroupRow>,
-    /// 命中下标 → 视觉行号（分组时两者错开，供键盘导航滚动）。
-    row_of_hit: Vec<usize>,
     limit: usize,
-    selected: usize,
-    scroll_handle: UniformListScrollHandle,
 
     show_settings: bool,
     use_mft: bool,
@@ -285,26 +386,27 @@ impl SearchApp {
 
         cx.subscribe_in(&query_input, window, |this, input, event, window, cx| match event {
             InputEvent::Change => {
-                this.query_text = input.read(cx).value().to_string();
+                this.session_mut().query_text = input.read(cx).value().to_string();
                 if this.maybe_search(cx) {
                     cx.notify();
                 }
             }
             InputEvent::PressEnter { .. } => {
-                let index = this.selected;
+                let index = this.session().selected;
                 this.perform_open(index, window, cx);
             }
             _ => {}
         })
         .detach();
 
+        let mut first_session = SearchSession::new(0);
+        first_session.fuzzy = config.fuzzy;
         Self {
             settings_skip_system: config.skip_system_dirs,
             settings_use_mft: config.use_mft,
             use_mft: config.use_mft,
             elevated: platform::is_elevated(),
             limit: config.limit,
-            fuzzy: config.fuzzy,
             store,
             query_input,
             settings_roots,
@@ -315,44 +417,48 @@ impl SearchApp {
                 expanded: HashSet::from(["safe", "review", "large", "dirs", "apps", "data"]),
                 ..CleanState::default()
             },
-            query_text: String::new(),
-            outcome: SearchOutcome::default(),
-            searched_for: String::new(),
-            searched_kind: Kind::Any,
-            searched_fuzzy: false,
-            searched_pinyin: PinyinMode::Off,
-            searched_content: false,
-            searched_sort: SortSpec::default(),
-            searched_query: query::SearchQuery::default(),
-            regex_errors: Vec::new(),
-            content_pending: false,
-            last_generation: 0,
-            kind_filter: Kind::Any,
-            sort: SortSpec::default(),
-            group_by: GroupBy::None,
-            group_rows: Vec::new(),
-            row_of_hit: Vec::new(),
-            selected: 0,
-            scroll_handle: UniformListScrollHandle::new(),
+            sessions: vec![first_session],
+            active: 0,
+            next_session_id: 1,
+            preview: PreviewState {
+                visible: config.preview_visible,
+                key: None,
+                is_dir: false,
+                is_image: false,
+                text: None,
+            },
             show_settings: false,
             config,
             last_size_save: Instant::now(),
         }
     }
 
-    /// 依据 group_by 重建结果列表的行序列（组头 + 命中行）。
+    fn session(&self) -> &SearchSession {
+        &self.sessions[self.active]
+    }
+
+    fn session_mut(&mut self) -> &mut SearchSession {
+        &mut self.sessions[self.active]
+    }
+
+    /// 依据当前会话的 group_by 重建结果列表的行序列（组头 + 命中行）。
+    fn rebuild_rows(&mut self) {
+        Self::rebuild_session_rows(self.session_mut());
+    }
+
     /// 组按 key 排序（目录按路径、扩展名字母序），组内保持当前排序；
     /// `row_of_hit` 把命中下标映射到视觉行号，供键盘导航滚动。
-    fn rebuild_rows(&mut self) {
-        let hits = &self.outcome.hits;
-        if self.group_by == GroupBy::None {
-            self.group_rows = (0..hits.len()).map(GroupRow::Item).collect();
-            self.row_of_hit = (0..hits.len()).collect();
+    fn rebuild_session_rows(session: &mut SearchSession) {
+        let hits = &session.outcome.hits;
+        if session.group_by == GroupBy::None {
+            session.group_rows = (0..hits.len()).map(GroupRow::Item).collect();
+            session.row_of_hit = (0..hits.len()).collect();
             return;
         }
+        let group_by = session.group_by;
         let keys: Vec<String> = hits
             .iter()
-            .map(|hit| match self.group_by {
+            .map(|hit| match group_by {
                 GroupBy::Dir => util::parent_of(&hit.path).to_string(),
                 GroupBy::Ext => group_ext_key(hit),
                 GroupBy::None => String::new(),
@@ -373,10 +479,9 @@ impl SearchApp {
             row_of_hit[h] = rows.len();
             rows.push(GroupRow::Item(h));
         }
-        self.group_rows = rows;
-        self.row_of_hit = row_of_hit;
+        session.group_rows = rows;
+        session.row_of_hit = row_of_hit;
     }
-
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.maybe_search(cx);
         changed |= self.poll_clean();
@@ -396,66 +501,72 @@ impl SearchApp {
     /// Returns whether the outcome changed.
     ///
     /// 内容搜索（`content:`）要逐文件读磁盘（可达数秒），放到后台线程执行；
-    /// 完成后按查询签名回填结果，期间显示「正在搜索文件内容」。
+    /// 完成后按会话 id 回填结果（会话可能已被切走但未关闭），期间显示
+    /// 「正在搜索文件内容」。
     fn maybe_search(&mut self, cx: &mut Context<Self>) -> bool {
         let generation = self.store.generation.load(Ordering::Relaxed);
-        let changed = generation != self.last_generation
-            || self.query_text != self.searched_for
-            || self.kind_filter != self.searched_kind
-            || self.fuzzy != self.searched_fuzzy
-            || self.sort != self.searched_sort;
-        if !changed {
-            return false;
+        {
+            let s = self.session();
+            let changed = generation != s.last_generation
+                || s.query_text != s.searched_for
+                || s.kind_filter != s.searched_kind
+                || s.fuzzy != s.searched_fuzzy
+                || s.sort != s.searched_sort;
+            if !changed {
+                return false;
+            }
         }
-        self.last_generation = generation;
-        self.searched_for.clone_from(&self.query_text);
-        self.searched_kind = self.kind_filter;
-        self.searched_fuzzy = self.fuzzy;
-        self.searched_sort = self.sort;
+        let session_id = self.session().id;
+        let mut q = {
+            let s = self.session_mut();
+            s.last_generation = generation;
+            s.searched_for.clone_from(&s.query_text);
+            s.searched_kind = s.kind_filter;
+            s.searched_fuzzy = s.fuzzy;
+            s.searched_sort = s.sort;
 
-        let mut q = query::parse(&self.query_text, self.fuzzy);
-        self.searched_query = q.clone();
-        self.searched_pinyin = q.pinyin_mode;
-        self.searched_content = q.has_content();
-        if self.kind_filter != Kind::Any {
-            q.kind = self.kind_filter;
-        }
-        // GUI 排序按钮优先于查询文本里的 sort: token（与 kind 覆盖同语义）。
-        q.sort = self.sort;
-        q.limit = self.limit;
+            let mut q = query::parse(&s.query_text, s.fuzzy);
+            s.searched_query = q.clone();
+            s.searched_pinyin = q.pinyin_mode;
+            s.searched_content = q.has_content();
+            if s.kind_filter != Kind::Any {
+                q.kind = s.kind_filter;
+            }
+            // GUI 排序按钮优先于查询文本里的 sort: token（与 kind 覆盖同语义）。
+            q.sort = s.sort;
+            q.limit = self.limit;
+            q
+        };
 
         if q.has_content() {
-            self.content_pending = true;
-            self.outcome = SearchOutcome::default();
-            self.selected = 0;
-            self.rebuild_rows();
-            let store = self.store.clone();
             let regex_errors = q.regex_errors.clone();
-            let sig = (
-                self.query_text.clone(),
-                self.kind_filter,
-                self.fuzzy,
-                self.sort,
-                generation,
-            );
+            {
+                let s = self.session_mut();
+                s.content_pending = true;
+                s.outcome = SearchOutcome::default();
+                s.selected = 0;
+            }
+            Self::rebuild_session_rows(self.session_mut());
+            self.refresh_preview(cx);
+            let store = self.store.clone();
+            let sig = (session_id, generation);
             cx.spawn(async move |this, cx| {
                 let out = cx
                     .background_executor()
                     .spawn(async move { store.search(&q) })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    let generation = app.store.generation.load(Ordering::Relaxed);
-                    if app.searched_for == sig.0
-                        && app.searched_kind == sig.1
-                        && app.searched_fuzzy == sig.2
-                        && app.searched_sort == sig.3
-                        && generation == sig.4
+                    // 回填到发起搜索的会话（可能已切走）；索引代数已变则丢弃。
+                    if let Some(s) = app
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == sig.0 && s.last_generation == sig.1)
                     {
-                        app.content_pending = false;
-                        app.outcome = out;
-                        app.regex_errors = regex_errors;
-                        app.rebuild_rows();
-                        app.selected = app.selected.min(app.outcome.hits.len().saturating_sub(1));
+                        s.content_pending = false;
+                        s.outcome = out;
+                        s.regex_errors = regex_errors;
+                        s.selected = s.selected.min(s.outcome.hits.len().saturating_sub(1));
+                        Self::rebuild_session_rows(s);
                         cx.notify();
                     }
                 });
@@ -464,20 +575,26 @@ impl SearchApp {
             return true;
         }
 
-        self.content_pending = false;
-        self.outcome = self.store.search(&q);
-        self.regex_errors = q.regex_errors;
+        let out = self.store.search(&q);
+        {
+            let s = self.session_mut();
+            s.content_pending = false;
+            s.outcome = out;
+            s.regex_errors = q.regex_errors;
+            s.selected = s.selected.min(s.outcome.hits.len().saturating_sub(1));
+        }
         self.rebuild_rows();
-        self.selected = self.selected.min(self.outcome.hits.len().saturating_sub(1));
+        self.refresh_preview(cx);
         true
     }
 
     fn perform_open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.outcome.hits.get(index) else {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
             return;
         };
         let path = hit.path.clone();
-        self.selected = index;
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
         if let Err(err) = platform::open_path(&path) {
             window.push_notification(Notification::error(format!("无法打开: {err}")), cx);
         }
@@ -485,11 +602,12 @@ impl SearchApp {
     }
 
     fn perform_reveal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.outcome.hits.get(index) else {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
             return;
         };
         let path = hit.path.clone();
-        self.selected = index;
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
         if let Err(err) = platform::reveal_in_explorer(&path) {
             window.push_notification(Notification::error(format!("无法定位: {err}")), cx);
         }
@@ -497,11 +615,12 @@ impl SearchApp {
     }
 
     fn copy_path(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.outcome.hits.get(index) else {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
             return;
         };
         let path = hit.path.clone();
-        self.selected = index;
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(path));
         window.push_notification(Notification::success("已复制路径"), cx);
         cx.notify();
@@ -513,7 +632,7 @@ impl SearchApp {
             cx.notify();
             return;
         }
-        self.query_text.clear();
+        self.session_mut().query_text.clear();
         self.query_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
@@ -529,17 +648,351 @@ impl SearchApp {
     }
 
     fn navigate(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let len = self.outcome.hits.len();
+        let len = self.session().outcome.hits.len();
         if delta != 0 && len > 0 {
-            let next = (self.selected as i64 + delta).clamp(0, len as i64 - 1) as usize;
-            if next != self.selected {
-                self.selected = next;
+            let s = self.session_mut();
+            let next = (s.selected as i64 + delta).clamp(0, len as i64 - 1) as usize;
+            if next != s.selected {
+                s.selected = next;
                 // 分组时视觉行号 ≠ 命中下标，经 row_of_hit 映射。
-                if let Some(&row) = self.row_of_hit.get(next) {
-                    self.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+                if let Some(&row) = s.row_of_hit.get(next) {
+                    s.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
                 }
+                drop(s);
+                self.refresh_preview(cx);
                 cx.notify();
             }
+        }
+    }
+
+    // ---------- 搜索会话标签 ----------
+
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        self.sessions.push(SearchSession::new(id));
+        self.active = self.sessions.len() - 1;
+        self.sync_input_to_active(window, cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// 关闭当前标签；只剩一个时重置为空会话。
+    fn close_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_session_at(self.active, window, cx);
+    }
+
+    fn close_session_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() {
+            return;
+        }
+        if self.sessions.len() == 1 {
+            let id = self.next_session_id;
+            self.next_session_id += 1;
+            self.sessions = vec![SearchSession::new(id)];
+            self.active = 0;
+        } else {
+            self.sessions.remove(index);
+            if self.active >= self.sessions.len() {
+                self.active = self.sessions.len() - 1;
+            } else if self.active > index {
+                self.active -= 1;
+            } else if self.active == index {
+                self.active = self.active.min(self.sessions.len() - 1);
+            }
+        }
+        self.sync_input_to_active(window, cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn switch_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.sessions.len() || index == self.active {
+            return;
+        }
+        self.active = index;
+        self.sync_input_to_active(window, cx);
+        // 索引代数落后的会话自动重跑查询（set_value 触发 Change 也会兜底）。
+        let generation = self.store.generation.load(Ordering::Relaxed);
+        if self.session().last_generation != generation && self.session().has_query() {
+            self.maybe_search(cx);
+        }
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn switch_session_delta(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.sessions.len() as i64;
+        let next = (self.active as i64 + delta).rem_euclid(n) as usize;
+        self.switch_session(next, window, cx);
+    }
+
+    /// 把当前会话的查询词回填到共享输入框（触发 Change → query_text 同步）。
+    fn sync_input_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.session().query_text.clone();
+        self.query_input.update(cx, |state, cx| {
+            state.set_value(&text, window, cx);
+        });
+    }
+
+    // ---------- 预览面板 ----------
+
+    fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.preview.visible = visible;
+        self.config.preview_visible = visible;
+        let _ = self.config.save();
+        if visible {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    /// 选中项变化后刷新预览缓存：key 变了才后台重读文本。
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let sess = self.session();
+        let hit = sess.outcome.hits.get(sess.selected);
+        let key = hit.map(|h| (sess.id, sess.selected, h.path.clone()));
+        if key == self.preview.key {
+            return;
+        }
+        let (is_dir, is_image) = match hit {
+            Some(h) => (h.is_dir, is_image_path(&h.name)),
+            None => (false, false),
+        };
+        self.preview.key = key;
+        self.preview.is_dir = is_dir;
+        self.preview.is_image = is_image;
+        self.preview.text = None;
+        let Some((_, _, path)) = self.preview.key.clone() else {
+            return;
+        };
+        if is_dir || is_image {
+            return;
+        }
+        let key_path = self.preview.key.as_ref().unwrap().2.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fs_core::content::read_text_preview(&path, PREVIEW_MAX_BYTES) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                // 快速切换选中时丢弃过期读取（预览仍指向同一文件才回填）。
+                if app
+                    .preview
+                    .key
+                    .as_ref()
+                    .is_some_and(|(_, _, p)| *p == key_path)
+                {
+                    app.preview.text = Some(
+                        result.ok_or_else(|| "二进制文件或读取失败，无法预览文本".to_string()),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 预览面板：元数据 + 文本 / 图片预览。
+    fn preview_panel(
+        &self,
+        entity: Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let sess = self.session();
+        let hit = sess.outcome.hits.get(sess.selected);
+        let name = hit.map(|h| h.name.clone()).unwrap_or_default();
+        let path = hit.map(|h| h.path.clone()).unwrap_or_default();
+        let ext = hit
+            .filter(|h| !h.is_dir)
+            .and_then(|h| h.name.rsplit_once('.'))
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            .map(|(_, e)| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "文件".into());
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px(px(10.))
+            .py(px(8.))
+            .child(if let Some(h) = hit {
+                Icon::new(hit_icon(h))
+                    .small()
+                    .text_color(if h.is_dir { DIR_COLOR } else { FILE_COLOR })
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(SharedString::from(name.clone())),
+            )
+            .child(
+                div()
+                    .id("close-preview")
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .hover(|s| s.bg(theme.border))
+                    .child("×")
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |app, cx| app.set_preview_visible(false, cx));
+                    }),
+            );
+
+        let meta = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .w(px(52.))
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(value)),
+                )
+        };
+
+        let mut meta_col = div().flex().flex_col().gap_1().px(px(10.)).pb(px(8.));
+        meta_col = meta_col
+            .child(meta("路径", path.clone()))
+            .when_some(
+                hit.filter(|h| !h.is_dir).map(|h| h.size),
+                |col, size| col.child(meta("大小", util::human_size(size))),
+            )
+            .when_some(
+                hit.filter(|h| h.mtime != 0).map(|h| h.mtime),
+                |col, mtime| col.child(meta("修改", util::format_unix_time(mtime))),
+            )
+            .child(meta("类型", if hit.is_some_and(|h| h.is_dir) { "目录".into() } else { ext }));
+
+        let mut body = div()
+            .id("preview-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(10.))
+            .pb(px(10.))
+            .text_size(px(12.))
+            .text_color(theme.muted_foreground);
+        if hit.is_none() {
+            body = body.child("在结果列表中选择一项查看详情");
+        } else if self.preview.is_dir {
+            body = body.child("目录没有文件预览；双击打开或右键「打开所在文件夹」");
+        } else if self.preview.is_image {
+            body = body.child(
+                img(PathBuf::from(&path))
+                    .max_w_full()
+                    .max_h(px(420.))
+                    .text_color(theme.muted_foreground),
+            );
+        } else {
+            match &self.preview.text {
+                None => body = body.child("正在读取…"),
+                Some(Ok(text)) => {
+                    let truncated = text.len() as u64 >= PREVIEW_MAX_BYTES;
+                    body = body
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(text.clone()))
+                        .when(truncated, |b| {
+                            b.child(div().pt(px(8.)).text_color(theme.muted_foreground).child(
+                                format!("仅显示前 {} KB", PREVIEW_MAX_BYTES / 1024),
+                            ))
+                        });
+                }
+                Some(Err(err)) => body = body.child(SharedString::from(err.clone())),
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(theme.secondary)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(header)
+            .child(meta_col)
+            .child(div().h(px(1.)).bg(theme.border))
+            .child(body)
+    }
+
+    // ---------- 拖入 ----------
+
+    /// 外部文件拖入：设置面板打开时把路径追加进「索引目录」；否则把首个路径
+    /// 转成 `in:` 查询词（文件取其父目录），替换已有 in:/path: 词。
+    fn handle_drop(
+        &mut self,
+        paths: &Arc<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        if self.show_settings {
+            let mut cur = self.settings_roots.read(cx).value().to_string();
+            for p in paths.iter() {
+                cur.push('\n');
+                cur.push_str(&p.to_string_lossy());
+            }
+            self.settings_roots.update(cx, |state, cx| {
+                state.set_value(&cur, window, cx);
+            });
+            window.push_notification(Notification::success("已把拖入路径加入索引目录"), cx);
+            return;
+        }
+        let target = if first.is_dir() {
+            first.clone()
+        } else {
+            first
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| first.clone())
+        };
+        let token = quote_token(&format!("in:{}", target.display()));
+        // 引号感知分词，避免拆散已有的带引号 token。
+        let terms: Vec<String> = query::split_tokens(&self.session().query_text)
+            .into_iter()
+            .map(|t| t.to_string())
+            .filter(|t| {
+                let low = t.to_ascii_lowercase();
+                !low.starts_with("in:") && !low.starts_with("path:")
+            })
+            .collect();
+        let new_query = format!("{} {token}", terms.join(" "))
+            .trim()
+            .to_string();
+        self.session_mut().query_text = new_query.clone();
+        self.query_input.update(cx, |state, cx| {
+            state.set_value(&new_query, window, cx);
+        });
+        if self.maybe_search(cx) {
+            cx.notify();
         }
     }
 
@@ -609,7 +1062,7 @@ impl SearchApp {
         config.excludes = excludes;
         config.skip_system_dirs = self.settings_skip_system;
         config.limit = limit.clamp(50, 5000);
-        config.fuzzy = self.fuzzy;
+        config.fuzzy = self.session().fuzzy;
         config.use_mft = self.settings_use_mft;
         self.use_mft = self.settings_use_mft;
         *self.store.config.write() = config.clone();
@@ -820,7 +1273,7 @@ impl Render for SearchApp {
                 let entity = entity.clone();
                 move |_: &OpenSelected, window, cx| {
                     entity.update(cx, |app, cx| {
-                        let index = app.selected;
+                        let index = app.session().selected;
                         app.perform_open(index, window, cx);
                     });
                 }
@@ -829,7 +1282,7 @@ impl Render for SearchApp {
                 let entity = entity.clone();
                 move |_: &RevealSelected, window, cx| {
                     entity.update(cx, |app, cx| {
-                        let index = app.selected;
+                        let index = app.session().selected;
                         app.perform_reveal(index, window, cx);
                     });
                 }
@@ -838,9 +1291,40 @@ impl Render for SearchApp {
                 let entity = entity.clone();
                 move |_: &CopySelected, window, cx| {
                     entity.update(cx, |app, cx| {
-                        let index = app.selected;
+                        let index = app.session().selected;
                         app.copy_path(index, window, cx);
                     });
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &NewSessionTab, window, cx| {
+                    entity.update(cx, |app, cx| app.new_session(window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &CloseSessionTab, window, cx| {
+                    entity.update(cx, |app, cx| app.close_session(window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &NextSessionTab, window, cx| {
+                    entity.update(cx, |app, cx| app.switch_session_delta(1, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &PrevSessionTab, window, cx| {
+                    entity.update(cx, |app, cx| app.switch_session_delta(-1, window, cx));
+                }
+            })
+            // 外部文件拖入：设置面板打开时追加索引目录，否则转为 in: 查询词。
+            .on_drop({
+                let entity = entity.clone();
+                move |paths: &Arc<Vec<PathBuf>>, window, cx| {
+                    entity.update(cx, |app, cx| app.handle_drop(paths, window, cx));
                 }
             })
             .child(self.title_bar(cx, entity.clone()))
@@ -935,6 +1419,7 @@ impl SearchApp {
             .px(px(14.))
             .py(px(10.))
             .gap_2()
+            .child(self.session_tabs(cx, entity.clone()))
             .child(
                 // search row
                 div()
@@ -972,13 +1457,13 @@ impl SearchApp {
                     .child(self.kind_button("kind-dir", "文件夹", Kind::Dir, entity.clone()))
                     .child(
                         Checkbox::new("fuzzy")
-                            .checked(self.fuzzy)
+                            .checked(self.session().fuzzy)
                             .label("模糊匹配")
                             .on_click({
                                 let entity = entity.clone();
                                 move |checked, _, cx| {
                                     entity.update(cx, |app, cx| {
-                                        app.fuzzy = *checked;
+                                        app.session_mut().fuzzy = *checked;
                                         app.config.fuzzy = *checked;
                                         let _ = app.config.save();
                                         if app.maybe_search(cx) {
@@ -993,6 +1478,19 @@ impl SearchApp {
                     .child(self.sort_button("sort-size", "大小", SortKey::Size, entity.clone()))
                     .child(self.sort_button("sort-mtime", "时间", SortKey::Mtime, entity.clone()))
                     .child(self.group_button(entity.clone()))
+                    .child({
+                        let entity = entity.clone();
+                        Button::new("toggle-preview")
+                            .label("预览")
+                            .ghost()
+                            .small()
+                            .selected(self.preview.visible)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |app, cx| {
+                                    app.set_preview_visible(!app.preview.visible, cx);
+                                })
+                            })
+                    })
                     .child(div().flex_1())
                     .child(
                         Button::new("rebuild")
@@ -1040,7 +1538,117 @@ impl SearchApp {
                         ),
                 )
             })
-            .child(self.results_area(cx))
+            .child(
+                // 结果区 + 可调宽预览面板（水平分割，拖动分隔条调宽）
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.preview.visible, |d| {
+                        d.child(
+                            h_resizable("results-split")
+                                .child(
+                                    resizable_panel()
+                                        .child(self.results_area(cx))
+                                        .size_range(px(420.)..px(200000.)),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .child(self.preview_panel(entity.clone(), cx))
+                                        .size(px(320.))
+                                        .size_range(px(220.)..px(100000.)),
+                                ),
+                        )
+                    })
+                    .when(!self.preview.visible, |d| d.child(self.results_area(cx))),
+            )
+    }
+
+    /// 会话标签条：每个搜索会话一个 chip，末尾是「新建」按钮。
+    fn session_tabs(&self, cx: &mut Context<Self>, entity: Entity<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .overflow_hidden();
+        for (i, s) in self.sessions.iter().enumerate() {
+            let theme = theme.clone();
+            let active = i == self.active;
+            let label = SharedString::from(s.label());
+            let switch_entity = entity.clone();
+            let close_entity = entity.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("session-tab-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .map({
+                        let theme = theme.clone();
+                        move |d| {
+                            if active {
+                                d.bg(theme.secondary).text_color(theme.foreground)
+                            } else {
+                                d.text_color(theme.muted_foreground)
+                                    .hover(|s| s.bg(theme.secondary))
+                            }
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        switch_entity.update(cx, |app, cx| {
+                            app.switch_session(i, window, cx);
+                        })
+                    })
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .max_w(px(140.))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("session-tab-close-{i}")))
+                            .px(px(3.))
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.border))
+                            .child("×")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                close_entity.update(cx, |app, cx| {
+                                    app.close_session_at(i, window, cx);
+                                })
+                            }),
+                    ),
+            );
+        }
+        let new_entity = entity;
+        row.child(
+            div()
+                .id("session-tab-new")
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.bg(theme.secondary))
+                .child("＋")
+                .on_click(move |_, window, cx| {
+                    new_entity.update(cx, |app, cx| {
+                        app.new_session(window, cx);
+                    })
+                }),
+        )
     }
 
     fn kind_button(
@@ -1050,7 +1658,7 @@ impl SearchApp {
         kind: Kind,
         entity: Entity<Self>,
     ) -> impl IntoElement + use<> {
-        let current = self.kind_filter;
+        let current = self.session().kind_filter;
         Button::new(id)
             .label(label)
             .ghost()
@@ -1058,7 +1666,7 @@ impl SearchApp {
             .selected(current == kind)
             .on_click(move |_, _, cx| {
                 entity.update(cx, |app, cx| {
-                    app.kind_filter = kind;
+                    app.session_mut().kind_filter = kind;
                     if app.maybe_search(cx) {
                         cx.notify();
                     }
@@ -1074,9 +1682,9 @@ impl SearchApp {
         key: SortKey,
         entity: Entity<Self>,
     ) -> impl IntoElement + use<> {
-        let active = self.sort.key == key;
+        let active = self.session().sort.key == key;
         let label = if active {
-            let arrow = if self.sort.reverse { "↑" } else { "↓" };
+            let arrow = if self.session().sort.reverse { "↑" } else { "↓" };
             format!("{label} {arrow}")
         } else {
             label.to_string()
@@ -1088,14 +1696,16 @@ impl SearchApp {
             .selected(active)
             .on_click(move |_, _, cx| {
                 entity.update(cx, |app, cx| {
-                    if app.sort.key == key {
-                        app.sort.reverse = !app.sort.reverse;
+                    let s = app.session_mut();
+                    if s.sort.key == key {
+                        s.sort.reverse = !s.sort.reverse;
                     } else {
-                        app.sort = SortSpec {
+                        s.sort = SortSpec {
                             key,
                             reverse: false,
                         };
                     }
+                    drop(s);
                     if app.maybe_search(cx) {
                         cx.notify();
                     }
@@ -1105,7 +1715,7 @@ impl SearchApp {
 
     /// 分组切换按钮：循环 无 → 扩展名 → 目录。
     fn group_button(&self, entity: Entity<Self>) -> impl IntoElement + use<> {
-        let label = match self.group_by {
+        let label = match self.session().group_by {
             GroupBy::None => "分组: 无",
             GroupBy::Ext => "分组: 扩展名",
             GroupBy::Dir => "分组: 目录",
@@ -1114,10 +1724,10 @@ impl SearchApp {
             .label(label)
             .ghost()
             .small()
-            .selected(self.group_by != GroupBy::None)
+            .selected(self.session().group_by != GroupBy::None)
             .on_click(move |_, _, cx| {
                 entity.update(cx, |app, cx| {
-                    app.group_by = match app.group_by {
+                    app.session_mut().group_by = match app.session().group_by {
                         GroupBy::None => GroupBy::Ext,
                         GroupBy::Ext => GroupBy::Dir,
                         GroupBy::Dir => GroupBy::None,
@@ -1130,8 +1740,8 @@ impl SearchApp {
 
     fn results_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let phase = self.store.status.read().phase;
-        let query_empty = self.query_text.trim().is_empty();
-        let no_hits = self.outcome.hits.is_empty();
+        let query_empty = self.session().query_text.trim().is_empty();
+        let no_hits = self.session().outcome.hits.is_empty();
 
         div()
             .flex()
@@ -1157,7 +1767,7 @@ impl SearchApp {
             })
             .when(!query_empty && no_hits, |d| {
                 let scanning = matches!(phase, Phase::Scanning | Phase::Loading);
-                d.child(if self.content_pending {
+                d.child(if self.session().content_pending {
                     empty_hint(
                         "正在搜索文件内容…",
                         "逐文件读取内容匹配关键词（UTF-8 / UTF-16 / GBK，二进制跳过）".to_string(),
@@ -1176,8 +1786,8 @@ impl SearchApp {
                     .into_any_element()
                 })
             })
-            .when(!query_empty && !self.regex_errors.is_empty(), |d| {
-                let errs = self.regex_errors.join("；");
+            .when(!query_empty && !self.session().regex_errors.is_empty(), |d| {
+                let errs = self.session().regex_errors.join("；");
                 d.child(
                     div()
                         .px(px(6.))
@@ -1188,8 +1798,8 @@ impl SearchApp {
                 )
             })
             .when(!query_empty && !no_hits, |d| {
-                let total = self.outcome.total;
-                let shown = self.outcome.hits.len();
+                let total = self.session().outcome.total;
+                let shown = self.session().outcome.hits.len();
                 d.child(
                     div()
                         .px(px(6.))
@@ -1206,7 +1816,7 @@ impl SearchApp {
                             format!("找到 {} 个结果", util::thousands(total))
                         }),
                 )
-                .when(self.outcome.content_truncated, |d| {
+                .when(self.session().outcome.content_truncated, |d| {
                     d.child(
                         div()
                             .px(px(6.))
@@ -1215,7 +1825,7 @@ impl SearchApp {
                             .text_color(cx.theme().warning)
                             .child(format!(
                                 "内容扫描达到预算（已读 {} 个文件），结果可能不完整；可加 ext:/in:/size: 或文件名关键词缩小范围",
-                                util::thousands(self.outcome.content_scanned)
+                                util::thousands(self.session().outcome.content_scanned)
                             )),
                     )
                 })
@@ -1226,16 +1836,16 @@ impl SearchApp {
     fn result_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
         let theme = cx.theme().clone();
-        let selected = self.selected;
-        let total = self.group_rows.len();
+        let selected = self.session().selected;
+        let total = self.session().group_rows.len();
 
         uniform_list("results", total, cx.processor(
             move |this: &mut SearchApp, range: std::ops::Range<usize>, _window, _cx| {
                 let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
                 for r in range {
-                    let Some(GroupRow::Item(i)) = this.group_rows.get(r) else {
+                    let Some(GroupRow::Item(i)) = this.session().group_rows.get(r) else {
                         // 分组头行（不参与选中与点击）。
-                        if let Some(GroupRow::Header(label)) = this.group_rows.get(r) {
+                        if let Some(GroupRow::Header(label)) = this.session().group_rows.get(r) {
                             let label = SharedString::from(label.clone());
                             rows.push(
                                 div()
@@ -1254,7 +1864,7 @@ impl SearchApp {
                         continue;
                     };
                     let i = *i;
-                    let Some(hit) = this.outcome.hits.get(i) else {
+                    let Some(hit) = this.session().outcome.hits.get(i) else {
                         continue;
                     };
                     let is_dir = hit.is_dir;
@@ -1262,17 +1872,21 @@ impl SearchApp {
                     let parent = SharedString::from(util::parent_of(&hit.path));
                     // 匹配高亮区间：名称列按查询词条，内容预览按 content 词
                     // （偏移加上「行N: 」前缀的字节长度）。
-                    let name_ranges = query::highlight_ranges(&hit.name, &this.searched_query);
+                    let name_ranges =
+                        query::highlight_ranges(&hit.name, &this.session().searched_query);
                     let (preview, preview_ranges) = match &hit.line {
                         Some(l) => {
                             let prefix = format!("行{}: ", l.no);
                             let off = prefix.len();
                             let mut text = prefix.clone();
                             text.push_str(&l.text);
-                            let ranges = query::content_ranges(&l.text, &this.searched_query.content)
-                                .into_iter()
-                                .map(|rg| (rg.start + off)..(rg.end + off))
-                                .collect();
+                            let ranges = query::content_ranges(
+                                &l.text,
+                                &this.session().searched_query.content,
+                            )
+                            .into_iter()
+                            .map(|rg| (rg.start + off)..(rg.end + off))
+                            .collect();
                             (SharedString::from(text), ranges)
                         }
                         None => (parent.clone(), Vec::new()),
@@ -1301,10 +1915,11 @@ impl SearchApp {
                             .when(selected != i, |d| d.hover(|s| s.bg(theme.secondary)))
                             .on_click(move |event: &ClickEvent, window, cx| {
                                 click_entity.update(cx, |app, cx| {
-                                    app.selected = i;
+                                    app.session_mut().selected = i;
                                     if event.click_count() >= 2 {
                                         app.perform_open(i, window, cx);
                                     } else {
+                                        app.refresh_preview(cx);
                                         cx.notify();
                                     }
                                 })
@@ -1383,7 +1998,7 @@ impl SearchApp {
                 rows
             },
         ))
-        .track_scroll(&self.scroll_handle)
+        .track_scroll(&self.session().scroll_handle)
         .flex_1()
         .min_h_0()
     }
@@ -1617,8 +2232,8 @@ impl SearchApp {
                     .text_color(theme.muted_foreground)
                     .child(format!(
                         "结果 {} · 搜索 {}",
-                        util::thousands(self.outcome.hits.len()),
-                        util::human_duration(self.outcome.elapsed)
+                        util::thousands(self.session().outcome.hits.len()),
+                        util::human_duration(self.session().outcome.elapsed)
                     )),
             )
             .child(
@@ -1643,7 +2258,7 @@ impl SearchApp {
 
     fn pinyin_badge(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let theme = cx.theme().clone();
-        let (color, tip) = match self.searched_pinyin {
+        let (color, tip) = match self.session().searched_pinyin {
             PinyinMode::Off => return None,
             PinyinMode::Auto => (
                 theme.warning,
@@ -1667,7 +2282,7 @@ impl SearchApp {
 
     /// 内容搜索激活徽标（`content:` / `grep:` 词存在时显示）。
     fn content_badge(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        if !self.searched_content {
+        if !self.session().searched_content {
             return None;
         }
         let theme = cx.theme().clone();
@@ -2513,5 +3128,54 @@ mod tests {
         // 隐藏文件（stem 为空）与以点结尾的名称都归为通用文件。
         assert_eq!(hit_icon(&hit(".gitignore", false)), IconName::File);
         assert_eq!(hit_icon(&hit("weird.", false)), IconName::File);
+    }
+
+    #[test]
+    fn session_label_and_helpers() {
+        let mut s = SearchSession::new(7);
+        assert_eq!(s.label(), "新标签");
+        s.query_text = "report ext:pdf size:>10mb".into();
+        assert_eq!(s.label(), "report ext:pdf s…");
+        s.query_text = "这是个特别长的查询词用来测试截断行为".into();
+        assert_eq!(s.label().chars().count(), 17); // 16 + 省略号
+        assert!(s.has_query());
+        s.query_text = "  ".into();
+        assert!(!s.has_query());
+        assert_eq!(s.label(), "新标签");
+    }
+
+    #[test]
+    fn image_ext_and_quote_token() {
+        for n in ["a.png", "B.JPG", "c.jpeg", "d.webp", "e.ico"] {
+            assert!(is_image_path(n), "{n}");
+        }
+        for n in ["a.svg", "b.txt", "c", "d.mp4", ".png"] {
+            assert!(!is_image_path(n), "{n}");
+        }
+        assert_eq!(quote_token("C:\\plain\\path"), r"C:\plain\path");
+        assert_eq!(quote_token(r"D:\My Files"), r#""D:\My Files""#);
+    }
+
+    #[test]
+    fn drop_query_replaces_in_token() {
+        // 模拟 handle_drop 的查询词替换逻辑：保留非 in: 词，引号 token 不被拆散。
+        let existing = r#"report ext:pdf in:"D:\old dir""#;
+        let terms: Vec<String> = query::split_tokens(existing)
+            .into_iter()
+            .map(|t| t.to_string())
+            .filter(|t| {
+                let low = t.to_ascii_lowercase();
+                !low.starts_with("in:") && !low.starts_with("path:")
+            })
+            .collect();
+        let new_query = format!(
+            "{} {}",
+            terms.join(" "),
+            quote_token(&format!("in:{}", r#"E:\new folder"#))
+        );
+        assert_eq!(new_query, r#"report ext:pdf "in:E:\new folder""#);
+        let q = query::parse(&new_query, false);
+        assert_eq!(q.under.as_deref(), Some(r#"e:\new folder"#));
+        assert_eq!(q.exts, vec!["pdf"]);
     }
 }
