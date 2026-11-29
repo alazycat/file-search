@@ -10,6 +10,7 @@ name = "fs_core"
 
 [dependencies]
 file-search-platform = { workspace = true }
+encoding_rs = { workspace = true }
 memchr = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }

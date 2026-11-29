@@ -21,6 +21,8 @@ fsearch — 快速文件搜索 (Windows)
   type:file        只匹配文件        type:dir      只匹配目录
   size:>10mb       大小过滤 (支持 >,<,>=,<=,=, 以及 1mb..2gb)
   in:D:\\work      限定目录        !word        排除包含 word 的路径
+  content:词       按文件内容搜索（同 grep:；UTF-8/UTF-16/GBK，二进制跳过；
+                   受预算限制：单文件 ≤4MB、总读取 ≤256MB 或 5 秒）
   *.rs             glob 通配符
 
 选项:
@@ -260,6 +262,8 @@ fn run() -> Result<ExitCode, String> {
                     "size": h.size,
                     "mtime": h.mtime,
                     "score": h.score,
+                    "line_no": h.line.as_ref().map(|l| l.no),
+                    "line": h.line.as_ref().map(|l| l.text.clone()),
                 })
             })
             .collect();
@@ -280,9 +284,18 @@ fn run() -> Result<ExitCode, String> {
             } else {
                 println!("{}", hit.path);
             }
+            if let Some(line) = &hit.line {
+                println!("    行{}: {}", line.no, line.text);
+            }
         }
     }
 
+    if outcome.content_truncated {
+        eprintln!(
+            "注意: 内容扫描达到预算（已读 {} 个文件），结果可能不完整；可加 ext:/in:/size: 或文件名关键词缩小范围",
+            util::thousands(outcome.content_scanned)
+        );
+    }
     eprintln!(
         "{} 个结果 (显示 {}), 搜索耗时 {}{}",
         util::thousands(outcome.total),

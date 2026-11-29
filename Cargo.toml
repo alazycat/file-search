@@ -25,6 +25,7 @@ file-search-clean = { path = "crates/clean" }
 file-search-gui = { path = "crates/gui" }
 
 # External dependencies — versions are pinned once here.
+encoding_rs = "0.8"
 memchr = "2"
 notify = "9"
 parking_lot = "0.13"

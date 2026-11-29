@@ -62,6 +62,8 @@ pub struct SearchQuery {
     pub max_size: Option<u64>,
     /// Lowercase path prefix, `\`-separated.
     pub under: Option<String>,
+    /// 内容搜索词（`content:` / `grep:` 前缀），小写；多个词之间 AND。
+    pub content: Vec<String>,
     pub fuzzy: bool,
     pub limit: usize,
     /// 拼音首字母匹配的参与方式（任一词条激活即取更高优先级：Forced > Auto）。
@@ -79,6 +81,7 @@ impl Default for SearchQuery {
             min_size: None,
             max_size: None,
             under: None,
+            content: Vec::new(),
             fuzzy: false,
             limit: 500,
             pinyin_mode: PinyinMode::Off,
@@ -96,10 +99,16 @@ impl SearchQuery {
             && self.min_size.is_none()
             && self.max_size.is_none()
             && self.under.is_none()
+            && self.content.is_empty()
     }
 
     pub fn has_text_terms(&self) -> bool {
         !self.terms.is_empty()
+    }
+
+    /// Whether the query searches inside file contents.
+    pub fn has_content(&self) -> bool {
+        !self.content.is_empty()
     }
 }
 
@@ -173,6 +182,15 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
             if let Some((min, max)) = parse_size(v) {
                 q.min_size = min;
                 q.max_size = max;
+            }
+            continue;
+        }
+
+        // 内容搜索词：`content:` / `grep:`（大小写均可，值统一小写）。
+        let low = lower(tok);
+        if let Some(v) = low.strip_prefix("content:").or_else(|| low.strip_prefix("grep:")) {
+            if !v.is_empty() {
+                q.content.push(v.to_string());
             }
             continue;
         }
@@ -273,6 +291,15 @@ fn parse_size_value(s: &str) -> Option<u64> {
     Some((value * mult as f64) as u64)
 }
 
+/// 内容命中的行预览（仅 `content:` / `grep:` 查询有值）。
+#[derive(Debug, Clone)]
+pub struct LinePreview {
+    /// 1-based line number.
+    pub no: u32,
+    /// Truncated line text around the match.
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub idx: u32,
@@ -282,6 +309,8 @@ pub struct Hit {
     pub size: u64,
     pub mtime: u32,
     pub is_dir: bool,
+    /// 首个内容命中行（内容搜索时才有）。
+    pub line: Option<LinePreview>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -290,6 +319,10 @@ pub struct SearchOutcome {
     /// Total number of matching entries (may exceed `hits.len()`).
     pub total: usize,
     pub elapsed: Duration,
+    /// 内容搜索实际尝试读取的文件数（无 `content:` 时为 0）。
+    pub content_scanned: usize,
+    /// 内容搜索达到预算被截断（结果可能不完整）。
+    pub content_truncated: bool,
 }
 
 /// Byte length of the extension part without the dot.
@@ -322,7 +355,11 @@ fn fold_char(c: char) -> char {
 /// non-ASCII needles (CJK, accented text) the bytes are compared as-is: CJK has
 /// no case, so this is exact; case variants of cased non-ASCII letters in the
 /// *directory* part are not folded (file names are matched via `lower_name`).
-fn find_ci(hay: &str, needle_lower: &str) -> Option<usize> {
+///
+/// `needle_lower` must already be lowercased. The returned byte offset is
+/// always on a char boundary (ASCII bytes cannot match inside a multi-byte
+/// UTF-8 sequence; exact matches respect UTF-8 self-synchronization).
+pub(crate) fn find_ci(hay: &str, needle_lower: &str) -> Option<usize> {
     if needle_lower.is_empty() {
         return Some(0);
     }
@@ -640,12 +677,19 @@ fn match_score(index: &Index, i: usize, q: &SearchQuery) -> Option<u32> {
 }
 
 /// Run a query. Results are ranked by filename relevance, then by depth/length.
+///
+/// 带 `content:` 词时走两阶段：`metadata_pass`（索引上筛选打分）+ `content_pass`
+/// （锁外逐文件读内容）。
 pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
     let started = Instant::now();
     let mut outcome = SearchOutcome::default();
     if q.is_empty() || index.is_empty() {
         outcome.elapsed = started.elapsed();
         return outcome;
+    }
+    if q.has_content() {
+        let candidates = metadata_pass(index, q);
+        return content_pass(&candidates, q, started);
     }
 
     let limit = q.limit.clamp(1, 5000);
@@ -683,29 +727,7 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
 
     outcome.total = total.load(AtomicOrdering::Relaxed);
 
-    candidates.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| {
-                let (na, nb) = (
-                    index.lower_name(a.1 as usize),
-                    index.lower_name(b.1 as usize),
-                );
-                na.len().cmp(&nb.len())
-            })
-            .then_with(|| {
-                index
-                    .entry(a.1 as usize)
-                    .is_dir()
-                    .cmp(&index.entry(b.1 as usize).is_dir())
-            })
-            .then_with(|| {
-                index
-                    .entry(a.1 as usize)
-                    .path_len
-                    .cmp(&index.entry(b.1 as usize).path_len)
-            })
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    candidates.sort_unstable_by(|a, b| rank_order(index, a, b));
     candidates.truncate(limit);
 
     outcome.hits = candidates
@@ -721,6 +743,7 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
                 size: e.size,
                 mtime: e.mtime,
                 is_dir: e.is_dir(),
+                line: None,
             }
         })
         .collect();
@@ -752,6 +775,154 @@ pub fn cmp_hits(a: &Hit, b: &Hit) -> Ordering {
         .cmp(&a.score)
         .then_with(|| a.name.len().cmp(&b.name.len()))
         .then_with(|| a.path.len().cmp(&b.path.len()))
+}
+
+/// Canonical candidate ordering: score desc, then shorter names, files before
+/// dirs, shallower paths, then index order. Shared by `search` and
+/// `metadata_pass`.
+fn rank_order(index: &Index, a: &(u32, u32), b: &(u32, u32)) -> Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| {
+            let (na, nb) = (
+                index.lower_name(a.1 as usize),
+                index.lower_name(b.1 as usize),
+            );
+            na.len().cmp(&nb.len())
+        })
+        .then_with(|| {
+            index
+                .entry(a.1 as usize)
+                .is_dir()
+                .cmp(&index.entry(b.1 as usize).is_dir())
+        })
+        .then_with(|| {
+            index
+                .entry(a.1 as usize)
+                .path_len
+                .cmp(&index.entry(b.1 as usize).path_len)
+        })
+        .then_with(|| a.1.cmp(&b.1))
+}
+
+/// 内容搜索的中间候选：元数据阶段完成筛选与打分后，携带所有权数据退出
+/// 索引读锁（文件 I/O 阶段不再持有锁）。
+#[derive(Debug, Clone)]
+pub struct ScoredCandidate {
+    pub idx: u32,
+    pub score: u32,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime: u32,
+}
+
+/// 内容搜索第一阶段：在索引上做名称/元数据过滤与打分，返回带所有权的候选。
+///
+/// 目录与超过单文件大小上限的文件直接排除；候选按 `content::MAX_CANDIDATES`
+/// 截断——有名称词时按相关性排序取前缀，纯内容查询（无名称词）按大小升序
+/// 取前缀，让预算内尽量多扫小文件。
+pub fn metadata_pass(index: &Index, q: &SearchQuery) -> Vec<ScoredCandidate> {
+    const CHUNK: usize = 8192;
+    let max_file = crate::content::MAX_FILE_BYTES;
+
+    let mut candidates: Vec<(u32, u32)> = index
+        .entries
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let mut local: Vec<(u32, u32)> = Vec::new();
+            for (offset, e) in chunk.iter().enumerate() {
+                if e.is_deleted() || e.is_dir() || e.size > max_file {
+                    continue;
+                }
+                let i = chunk_idx * CHUNK + offset;
+                if let Some(score) = match_score(index, i, q) {
+                    local.push((score, i as u32));
+                }
+            }
+            local
+        })
+        .reduce(Vec::new, |mut acc, mut v| {
+            acc.append(&mut v);
+            acc
+        });
+
+    if q.terms.is_empty() {
+        candidates.sort_unstable_by_key(|&(_, i)| index.entry(i as usize).size);
+    } else {
+        candidates.sort_unstable_by(|a, b| rank_order(index, a, b));
+    }
+    candidates.truncate(crate::content::MAX_CANDIDATES);
+
+    candidates
+        .into_iter()
+        .map(|(score, idx)| {
+            let i = idx as usize;
+            let e = *index.entry(i);
+            ScoredCandidate {
+                idx,
+                score,
+                path: index.path(i).to_string(),
+                name: index.name(i).to_string(),
+                size: e.size,
+                mtime: e.mtime,
+            }
+        })
+        .collect()
+}
+
+/// 内容命中的固定加分：让名称命中的文件排在纯内容命中之上。
+const CONTENT_SCORE_BONUS: u32 = 350;
+
+/// 内容搜索第二阶段：在锁外逐文件读取内容并匹配 `q.content`。
+///
+/// `candidates` 需已按展示顺序排好；命中文件保持该顺序（`take(limit)` 截断）。
+pub fn content_pass(
+    candidates: &[ScoredCandidate],
+    q: &SearchQuery,
+    started: Instant,
+) -> SearchOutcome {
+    let mut outcome = SearchOutcome::default();
+    let budget = crate::content::Budget::start();
+    // 携带候选下标收集命中，保证 hit 与候选一一对应（filter_map 会跳过未命中的候选）。
+    let matched: Vec<(usize, crate::content::ContentMatch)> = if q.content.is_empty() {
+        Vec::new()
+    } else {
+        candidates
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                crate::content::find_in_file(&c.path, c.size, &q.content, &budget).map(|m| (i, m))
+            })
+            .collect()
+    };
+    outcome.total = matched.len();
+    outcome.content_scanned = budget.scanned();
+    outcome.content_truncated = budget.truncated();
+
+    let limit = q.limit.clamp(1, 5000);
+    outcome.hits = matched
+        .into_iter()
+        .take(limit)
+        .map(|(i, m)| {
+            let c = &candidates[i];
+            Hit {
+                idx: c.idx,
+                score: c.score.saturating_add(CONTENT_SCORE_BONUS),
+                path: c.path.clone(),
+                name: c.name.clone(),
+                size: c.size,
+                mtime: c.mtime,
+                is_dir: false,
+                line: Some(LinePreview {
+                    no: m.line_no,
+                    text: m.line,
+                }),
+            }
+        })
+        .collect();
+    outcome.elapsed = started.elapsed();
+    outcome
 }
 
 #[cfg(test)]
@@ -946,5 +1117,67 @@ mod tests {
         let out = run("", false);
         assert!(out.hits.is_empty());
         assert_eq!(out.total, 0);
+    }
+
+    #[test]
+    fn parses_content_terms() {
+        let q = parse("content:foo grep:Bar ext:rs", false);
+        assert_eq!(q.content, vec!["foo", "bar"]);
+        assert!(q.has_content());
+        assert!(!q.is_empty());
+        assert!(q.terms.is_empty());
+        assert_eq!(q.exts, vec!["rs"]);
+
+        // 大小写前缀均可，值统一小写。
+        assert_eq!(parse("Content:Rust", false).content, vec!["rust"]);
+        // 空值忽略。
+        assert!(parse("content:", false).content.is_empty());
+    }
+
+    /// 内容搜索端到端：临时文件 + 内存索引。
+    #[test]
+    fn content_search_matches_file_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "fs-query-content-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"meeting agenda\nQ1 target 2024\n").unwrap();
+        std::fs::write(dir.join("todo.txt"), b"buy milk\nother stuff\n").unwrap();
+
+        let mut index = Index::new();
+        index.insert(&dir.join("notes.txt").to_string_lossy(), 40, 1, 0);
+        index.insert(&dir.join("todo.txt").to_string_lossy(), 30, 1, 0);
+        index.insert(&dir.join("sub").to_string_lossy(), 0, 1, FLAG_DIR);
+        index.rebuild_lookup();
+
+        // 纯内容查询：只有 notes.txt 内容含 2024，目录不参与。
+        let out = search(&index, &parse("content:2024", false));
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits[0].name, "notes.txt");
+        let line = out.hits[0].line.as_ref().unwrap();
+        assert_eq!(line.no, 2);
+        assert!(line.text.contains("2024"));
+        assert!(out.content_scanned >= 2);
+        assert!(!out.content_truncated);
+        assert!(out.hits.iter().all(|h| !h.is_dir));
+
+        // 名称词 + 内容词组合：todo.txt 内容不命中。
+        let out = search(&index, &parse("todo content:2024", false));
+        assert_eq!(out.total, 0);
+
+        // AND 语义：两个内容词都命中才通过。
+        let out = search(&index, &parse("content:meeting content:agenda", false));
+        assert_eq!(out.total, 1);
+        let out = search(&index, &parse("content:meeting content:milk", false));
+        assert_eq!(out.total, 0);
+
+        // 大小写不敏感：内容里的 "Target" 命中 "target"。
+        let out = search(&index, &parse("content:target", false));
+        assert_eq!(out.total, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

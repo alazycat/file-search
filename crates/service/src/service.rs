@@ -89,8 +89,18 @@ impl IndexStore {
     }
 
     pub fn search(&self, q: &SearchQuery) -> SearchOutcome {
-        let index = self.index.read();
-        query::search(&index, q)
+        if q.content.is_empty() {
+            let index = self.index.read();
+            return query::search(&index, q);
+        }
+        // 内容搜索需要逐文件读磁盘（可达数秒）：候选筛选在读锁内完成，
+        // 文件 I/O 放到锁外，避免长时间阻塞索引写入（重建 / USN 应用）。
+        let started = Instant::now();
+        let candidates = {
+            let index = self.index.read();
+            query::metadata_pass(&index, q)
+        };
+        query::content_pass(&candidates, q, started)
     }
 
     pub fn total_entries(&self) -> usize {

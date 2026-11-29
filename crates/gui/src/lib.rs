@@ -218,6 +218,9 @@ pub struct SearchApp {
     searched_kind: Kind,
     searched_fuzzy: bool,
     searched_pinyin: PinyinMode,
+    searched_content: bool,
+    /// 内容搜索在后台线程执行中（完成后回填 outcome）。
+    content_pending: bool,
     last_generation: u64,
 
     kind_filter: Kind,
@@ -253,7 +256,7 @@ impl SearchApp {
         cx.subscribe_in(&query_input, window, |this, input, event, window, cx| match event {
             InputEvent::Change => {
                 this.query_text = input.read(cx).value().to_string();
-                if this.maybe_search() {
+                if this.maybe_search(cx) {
                     cx.notify();
                 }
             }
@@ -288,6 +291,8 @@ impl SearchApp {
             searched_kind: Kind::Any,
             searched_fuzzy: false,
             searched_pinyin: PinyinMode::Off,
+            searched_content: false,
+            content_pending: false,
             last_generation: 0,
             kind_filter: Kind::Any,
             selected: 0,
@@ -299,7 +304,7 @@ impl SearchApp {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let mut changed = self.maybe_search();
+        let mut changed = self.maybe_search(cx);
         changed |= self.poll_clean();
         let busy = self.store.is_busy()
             || matches!(
@@ -315,7 +320,10 @@ impl SearchApp {
 
     /// Re-run the query when the text, filters or index generation changed.
     /// Returns whether the outcome changed.
-    fn maybe_search(&mut self) -> bool {
+    ///
+    /// 内容搜索（`content:`）要逐文件读磁盘（可达数秒），放到后台线程执行；
+    /// 完成后按查询签名回填结果，期间显示「正在搜索文件内容」。
+    fn maybe_search(&mut self, cx: &mut Context<Self>) -> bool {
         let generation = self.store.generation.load(Ordering::Relaxed);
         let changed = generation != self.last_generation
             || self.query_text != self.searched_for
@@ -331,10 +339,47 @@ impl SearchApp {
 
         let mut q = query::parse(&self.query_text, self.fuzzy);
         self.searched_pinyin = q.pinyin_mode;
+        self.searched_content = q.has_content();
         if self.kind_filter != Kind::Any {
             q.kind = self.kind_filter;
         }
         q.limit = self.limit;
+
+        if q.has_content() {
+            self.content_pending = true;
+            self.outcome = SearchOutcome::default();
+            self.selected = 0;
+            let store = self.store.clone();
+            let sig = (
+                self.query_text.clone(),
+                self.kind_filter,
+                self.fuzzy,
+                generation,
+            );
+            cx.spawn(async move |this, cx| {
+                let out = cx
+                    .background_executor()
+                    .spawn(async move { store.search(&q) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let generation = app.store.generation.load(Ordering::Relaxed);
+                    if app.searched_for == sig.0
+                        && app.searched_kind == sig.1
+                        && app.searched_fuzzy == sig.2
+                        && generation == sig.3
+                    {
+                        app.content_pending = false;
+                        app.outcome = out;
+                        app.selected = app.selected.min(app.outcome.hits.len().saturating_sub(1));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return true;
+        }
+
+        self.content_pending = false;
         self.outcome = self.store.search(&q);
         self.selected = self.selected.min(self.outcome.hits.len().saturating_sub(1));
         true
@@ -386,7 +431,7 @@ impl SearchApp {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
-        if self.maybe_search() {
+        if self.maybe_search(cx) {
             cx.notify();
         }
     }
@@ -846,7 +891,7 @@ impl SearchApp {
                                         app.fuzzy = *checked;
                                         app.config.fuzzy = *checked;
                                         let _ = app.config.save();
-                                        if app.maybe_search() {
+                                        if app.maybe_search(cx) {
                                             cx.notify();
                                         }
                                     })
@@ -919,7 +964,7 @@ impl SearchApp {
             .on_click(move |_, _, cx| {
                 entity.update(cx, |app, cx| {
                     app.kind_filter = kind;
-                    if app.maybe_search() {
+                    if app.maybe_search(cx) {
                         cx.notify();
                     }
                 })
@@ -948,14 +993,20 @@ impl SearchApp {
                 } else {
                     empty_hint(
                         "输入关键词开始搜索",
-                        "支持 ext:rs · size:>10mb · in:D:\\code · *.log · !排除 · type:dir".to_string(),
+                        "支持 ext:rs · size:>10mb · in:D:\\code · content:词 · *.log · !排除 · type:dir".to_string(),
                     )
                     .into_any_element()
                 })
             })
             .when(!query_empty && no_hits, |d| {
                 let scanning = matches!(phase, Phase::Scanning | Phase::Loading);
-                d.child(
+                d.child(if self.content_pending {
+                    empty_hint(
+                        "正在搜索文件内容…",
+                        "逐文件读取内容匹配关键词（UTF-8 / UTF-16 / GBK，二进制跳过）".to_string(),
+                    )
+                    .into_any_element()
+                } else {
                     empty_hint(
                         "没有匹配的结果",
                         (if scanning {
@@ -965,8 +1016,8 @@ impl SearchApp {
                         })
                         .to_string(),
                     )
-                    .into_any_element(),
-                )
+                    .into_any_element()
+                })
             })
             .when(!query_empty && !no_hits, |d| {
                 let total = self.outcome.total;
@@ -987,6 +1038,19 @@ impl SearchApp {
                             format!("找到 {} 个结果", util::thousands(total))
                         }),
                 )
+                .when(self.outcome.content_truncated, |d| {
+                    d.child(
+                        div()
+                            .px(px(6.))
+                            .pb(px(2.))
+                            .text_size(px(12.))
+                            .text_color(cx.theme().warning)
+                            .child(format!(
+                                "内容扫描达到预算（已读 {} 个文件），结果可能不完整；可加 ext:/in:/size: 或文件名关键词缩小范围",
+                                util::thousands(self.outcome.content_scanned)
+                            )),
+                    )
+                })
                 .child(self.result_list(cx))
             })
     }
@@ -1004,10 +1068,17 @@ impl SearchApp {
                     let Some(hit) = this.outcome.hits.get(i) else {
                         continue;
                     };
-                    let path = SharedString::from(hit.path.clone());
                     let is_dir = hit.is_dir;
                     let name = SharedString::from(hit.name.clone());
                     let parent = SharedString::from(util::parent_of(&hit.path));
+                    // 内容命中行预览：替代父目录展示，tooltip 里两者都保留。
+                    let preview = hit.line.as_ref().map(|l| {
+                        SharedString::from(format!("行{}: {}", l.no, l.text))
+                    });
+                    let tip = SharedString::from(match &hit.line {
+                        Some(l) => format!("{}\n行{}: {}", hit.path, l.no, l.text),
+                        None => hit.path.clone(),
+                    });
                     let click_entity = entity.clone();
                     let open_entity = entity.clone();
                     let reveal_entity = entity.clone();
@@ -1037,7 +1108,7 @@ impl SearchApp {
                                 })
                             })
                             .tooltip(move |_, cx| {
-                                cx.new(|_| Tooltip::new(path.clone())).into()
+                                cx.new(|_| Tooltip::new(tip.clone())).into()
                             })
                             .context_menu(move |menu: PopupMenu, _, _| {
                                 menu.item(
@@ -1095,7 +1166,7 @@ impl SearchApp {
                                     .whitespace_nowrap()
                                     .text_size(px(12.))
                                     .text_color(theme.muted_foreground)
-                                    .child(parent),
+                                    .child(preview.unwrap_or(parent)),
                             )
                             .into_any_element(),
                     );
@@ -1330,6 +1401,7 @@ impl SearchApp {
             )
             .child(div().flex_1())
             .children(self.pinyin_badge(cx))
+            .children(self.content_badge(cx))
             .child(
                 div()
                     .text_size(px(12.))
@@ -1381,6 +1453,26 @@ impl SearchApp {
                 .text_color(color)
                 .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
                 .child("拼音"),
+        )
+    }
+
+    /// 内容搜索激活徽标（`content:` / `grep:` 词存在时显示）。
+    fn content_badge(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.searched_content {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let tip = SharedString::from(
+            "content:/grep: 生效：按文件内容匹配（UTF-8 / UTF-16 / GBK，二进制跳过）\n\
+             受预算限制：单文件 ≤4MB、候选 ≤5 万、总读取 ≤256MB 或 5 秒，超限标记「可能不完整」",
+        );
+        Some(
+            div()
+                .id("content-badge")
+                .text_size(px(11.))
+                .text_color(theme.warning)
+                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+                .child("内容"),
         )
     }
 
