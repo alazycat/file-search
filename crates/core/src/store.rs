@@ -13,6 +13,11 @@ use fs_platform as platform;
 const SNAPSHOT_MAGIC: &[u8; 8] = b"FIDX2\0\0\0";
 const SNAPSHOT_VERSION: u32 = 6;
 
+/// 搜索历史上限（最新在前、去重）。
+pub const SEARCH_HISTORY_MAX: usize = 20;
+/// 收藏查询上限（对应 `Ctrl+1..9` 快速恢复）。
+pub const PINNED_QUERIES_MAX: usize = 9;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -36,6 +41,10 @@ pub struct Config {
     pub preview_visible: bool,
     /// Remembered preview panel width in px; `None` = default (320).
     pub preview_width: Option<f32>,
+    /// Recent search queries (newest first, deduped, capped).
+    pub search_history: Vec<String>,
+    /// Pinned queries shown as favorites; the query text doubles as its name.
+    pub pinned_queries: Vec<String>,
 }
 
 impl Default for Config {
@@ -54,6 +63,8 @@ impl Default for Config {
             use_mft: true,
             preview_visible: false,
             preview_width: None,
+            search_history: Vec::new(),
+            pinned_queries: Vec::new(),
         }
     }
 }
@@ -72,6 +83,33 @@ impl Config {
             }
         }
         roots
+    }
+
+    /// 记录一次搜索词到历史：最新在前、去重、trim 空串忽略、截断上限。
+    pub fn record_search(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.search_history.retain(|h| h != q);
+        self.search_history.insert(0, q.to_string());
+        self.search_history.truncate(SEARCH_HISTORY_MAX);
+    }
+
+    /// 钉住查询到收藏（查询词即名称；去重置顶、截断上限）。
+    pub fn pin_query(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.pinned_queries.retain(|p| p != q);
+        self.pinned_queries.insert(0, q.to_string());
+        self.pinned_queries.truncate(PINNED_QUERIES_MAX);
+    }
+
+    /// 取消钉住；不在收藏里时无操作。
+    pub fn unpin_query(&mut self, query: &str) {
+        self.pinned_queries.retain(|p| p != query);
     }
 
     pub fn build_options(&self) -> crate::index::BuildOptions {
@@ -630,6 +668,54 @@ mod tests {
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(back.preview_visible);
         assert_eq!(back.preview_width, Some(412.5));
+    }
+
+    #[test]
+    fn config_search_history_and_pins() {
+        let mut c = Config::default();
+        // 旧配置文件缺新字段：反序列化回落空列表（serde(default)）。
+        let old: Config = serde_json::from_str(r#"{"roots": ["C:\\"], "limit": 500}"#).unwrap();
+        assert!(old.search_history.is_empty());
+        assert!(old.pinned_queries.is_empty());
+
+        // 记录历史：最新在前、去重置顶、空串忽略。
+        c.record_search("a.txt");
+        c.record_search("b");
+        c.record_search("a.txt");
+        assert_eq!(c.search_history, vec!["a.txt", "b"]);
+        c.record_search("   ");
+        assert_eq!(c.search_history.len(), 2);
+        // trim：带空白的新词去重到已有项。
+        c.record_search(" b ");
+        assert_eq!(c.search_history, vec!["b", "a.txt"]);
+
+        // 上限截断。
+        for i in 0..(SEARCH_HISTORY_MAX as u32 + 5) {
+            c.record_search(&format!("q{i}"));
+        }
+        assert_eq!(c.search_history.len(), SEARCH_HISTORY_MAX);
+
+        // 钉住：新词置顶，已存在的词重新钉住时也置顶（最近使用优先）。
+        c.pin_query("report ext:pdf");
+        c.pin_query("in:D:\\work");
+        assert_eq!(c.pinned_queries, vec!["in:D:\\work", "report ext:pdf"]);
+        c.pin_query("report ext:pdf");
+        assert_eq!(c.pinned_queries, vec!["report ext:pdf", "in:D:\\work"]);
+        for i in 0..(PINNED_QUERIES_MAX as u32 + 3) {
+            c.pin_query(&format!("pin{i}"));
+        }
+        assert_eq!(c.pinned_queries.len(), PINNED_QUERIES_MAX);
+        // 取消钉住。
+        let first = c.pinned_queries[0].clone();
+        c.unpin_query(&first);
+        assert!(!c.pinned_queries.contains(&first));
+        c.unpin_query("不存在");
+        assert_eq!(c.pinned_queries.len(), PINNED_QUERIES_MAX - 1);
+
+        // 写入读回，历史与收藏都保留。
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.search_history.len(), SEARCH_HISTORY_MAX);
+        assert_eq!(back.pinned_queries.len(), PINNED_QUERIES_MAX - 1);
     }
 
     #[test]

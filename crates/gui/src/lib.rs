@@ -23,10 +23,11 @@ use gpui_kit::component::{
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    actions, div, hsla, img, px, relative, size, uniform_list, App, AnyWindowHandle, Bounds,
-    ClickEvent, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, KeyBinding, ObjectFit,
-    Pixels, Render, ScrollStrategy, SharedString, StyledText, TextStyle, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    actions, anchored, div, hsla, img, point, px, relative, size, uniform_list, AnchoredPositionMode,
+    Anchor, AnyElement, App, AnyWindowHandle, Bounds, ClickEvent, ClipboardItem, Context, Entity,
+    Focusable as _, FontWeight, HighlightStyle, KeyBinding, MouseButton, Pixels, Render,
+    ScrollStrategy, SharedString, StyledText, TextStyle, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowOptions,
 };
 
 use fs_clean::{self as clean, CleanReport, Safety, ScanOptions, delete::DeleteMode};
@@ -85,6 +86,15 @@ actions!(
         CloseSessionTab,
         NextSessionTab,
         PrevSessionTab,
+        Pinned1,
+        Pinned2,
+        Pinned3,
+        Pinned4,
+        Pinned5,
+        Pinned6,
+        Pinned7,
+        Pinned8,
+        Pinned9,
     ]
 );
 
@@ -120,6 +130,15 @@ pub fn run() {
                 KeyBinding::new(key("cmd-w", "ctrl-w"), CloseSessionTab, None),
                 KeyBinding::new("ctrl-tab", NextSessionTab, None),
                 KeyBinding::new("shift-ctrl-tab", PrevSessionTab, None),
+                KeyBinding::new("ctrl-1", Pinned1, None),
+                KeyBinding::new("ctrl-2", Pinned2, None),
+                KeyBinding::new("ctrl-3", Pinned3, None),
+                KeyBinding::new("ctrl-4", Pinned4, None),
+                KeyBinding::new("ctrl-5", Pinned5, None),
+                KeyBinding::new("ctrl-6", Pinned6, None),
+                KeyBinding::new("ctrl-7", Pinned7, None),
+                KeyBinding::new("ctrl-8", Pinned8, None),
+                KeyBinding::new("ctrl-9", Pinned9, None),
             ]);
 
             cx.on_window_closed(|cx, _window_id| {
@@ -361,6 +380,11 @@ pub struct SearchApp {
     /// 拖动结束后的去抖落盘定时器是否已挂起（拖动期间只挂一个）。
     preview_save_pending: bool,
 
+    /// 搜索历史/收藏下拉是否打开（聚焦输入框或点工具栏按钮时出现）。
+    history_open: bool,
+    /// 下拉内当前键盘选中条目（扁平下标：收藏在前、历史在后）。
+    history_sel: Option<usize>,
+
     limit: usize,
 
     show_settings: bool,
@@ -395,10 +419,25 @@ impl SearchApp {
                 }
             }
             InputEvent::PressEnter { .. } => {
-                let index = this.session().selected;
-                this.perform_open(index, window, cx);
+                if this.history_open {
+                    this.history_confirm(window, cx);
+                } else {
+                    let index = this.session().selected;
+                    this.perform_open(index, window, cx);
+                }
             }
             _ => {}
+        })
+        .detach();
+
+        // 输入框聚焦时自动展示历史/收藏下拉（无条目则不出现）。
+        let focus_handle = query_input.focus_handle(cx);
+        cx.on_focus(&focus_handle, window, |this, _window, cx| {
+            if !this.history_open && this.history_len() > 0 {
+                this.history_open = true;
+                this.history_sel = None;
+                cx.notify();
+            }
         })
         .detach();
 
@@ -433,6 +472,8 @@ impl SearchApp {
             },
             preview_width,
             preview_save_pending: false,
+            history_open: false,
+            history_sel: None,
             show_settings: false,
             config,
             last_size_save: Instant::now(),
@@ -523,7 +564,13 @@ impl SearchApp {
             }
         }
         let session_id = self.session().id;
-        let mut q = {
+        // 记录搜索历史（非空查询；最新在前去重，上限见 core）。
+        let query_text = self.session().query_text.clone();
+        if !query_text.trim().is_empty() {
+            self.config.record_search(&query_text);
+            let _ = self.config.save();
+        }
+        let q = {
             let s = self.session_mut();
             s.last_generation = generation;
             s.searched_for.clone_from(&s.query_text);
@@ -633,6 +680,12 @@ impl SearchApp {
     }
 
     fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_open {
+            self.history_open = false;
+            self.history_sel = None;
+            cx.notify();
+            return;
+        }
         if self.show_settings {
             self.show_settings = false;
             cx.notify();
@@ -645,6 +698,92 @@ impl SearchApp {
         });
         if self.maybe_search(cx) {
             cx.notify();
+        }
+    }
+
+    /// 浮层条目总数（收藏在前、历史在后）。
+    fn history_len(&self) -> usize {
+        self.config.pinned_queries.len() + self.config.search_history.len()
+    }
+
+    /// ↑/↓ 在历史下拉里移动键盘选中项；未选中时从端点进入。
+    fn history_nav(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let len = self.history_len();
+        if len == 0 {
+            return;
+        }
+        let cur = self
+            .history_sel
+            .map(|s| s as i64)
+            .unwrap_or(if delta > 0 { -1 } else { len as i64 });
+        let next = (cur + delta).clamp(0, len as i64 - 1) as usize;
+        self.history_sel = Some(next);
+        cx.notify();
+    }
+
+    /// Enter 确认当前键盘选中项。
+    fn history_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.history_sel else {
+            return;
+        };
+        let pinned = self.config.pinned_queries.len();
+        let text = if sel < pinned {
+            self.config.pinned_queries[sel].clone()
+        } else {
+            self.config
+                .search_history
+                .get(sel - pinned)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.apply_query_entry(&text, window, cx);
+    }
+
+    /// 选中一条历史/收藏：回填查询词并立即执行搜索，关闭浮层。
+    fn apply_query_entry(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_open = false;
+        self.history_sel = None;
+        self.session_mut().query_text = text.to_string();
+        self.query_input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.focus(window, cx);
+        });
+        self.maybe_search(cx);
+        cx.notify();
+    }
+
+    /// 工具栏按钮开关历史下拉（无条目时不开）。
+    fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_open {
+            self.history_open = false;
+            self.history_sel = None;
+        } else if self.history_len() > 0 {
+            self.history_open = true;
+            self.history_sel = None;
+            self.query_input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn pin_entry(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.config.pin_query(text);
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn unpin_entry(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.config.unpin_query(text);
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    /// `Ctrl+N` 恢复第 N 个收藏查询。
+    fn select_pinned(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.config.pinned_queries.get(idx).cloned() {
+            self.apply_query_entry(&text, window, cx);
         }
     }
 
@@ -664,7 +803,6 @@ impl SearchApp {
                 if let Some(&row) = s.row_of_hit.get(next) {
                     s.scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
                 }
-                drop(s);
                 self.refresh_preview(cx);
                 cx.notify();
             }
@@ -1255,13 +1393,25 @@ impl Render for SearchApp {
             .on_action({
                 let entity = entity.clone();
                 move |_: &NavDown, _, cx| {
-                    entity.update(cx, |app, cx| app.navigate(1, cx));
+                    entity.update(cx, |app, cx| {
+                        if app.history_open {
+                            app.history_nav(1, cx);
+                        } else {
+                            app.navigate(1, cx);
+                        }
+                    });
                 }
             })
             .on_action({
                 let entity = entity.clone();
                 move |_: &NavUp, _, cx| {
-                    entity.update(cx, |app, cx| app.navigate(-1, cx));
+                    entity.update(cx, |app, cx| {
+                        if app.history_open {
+                            app.history_nav(-1, cx);
+                        } else {
+                            app.navigate(-1, cx);
+                        }
+                    });
                 }
             })
             .on_action({
@@ -1286,8 +1436,12 @@ impl Render for SearchApp {
                 let entity = entity.clone();
                 move |_: &OpenSelected, window, cx| {
                     entity.update(cx, |app, cx| {
-                        let index = app.session().selected;
-                        app.perform_open(index, window, cx);
+                        if app.history_open {
+                            app.history_confirm(window, cx);
+                        } else {
+                            let index = app.session().selected;
+                            app.perform_open(index, window, cx);
+                        }
                     });
                 }
             })
@@ -1331,6 +1485,74 @@ impl Render for SearchApp {
                 let entity = entity.clone();
                 move |_: &PrevSessionTab, window, cx| {
                     entity.update(cx, |app, cx| app.switch_session_delta(-1, window, cx));
+                }
+            })
+            // Ctrl+1..9 恢复收藏查询（收藏不足 N 条时忽略）。
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned1, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(0, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned2, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(1, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned3, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(2, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned4, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(3, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned5, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(4, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned6, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(5, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned7, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(6, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned8, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(7, window, cx));
+                }
+            })
+            .on_action({
+                let entity = entity.clone();
+                move |_: &Pinned9, window, cx| {
+                    entity.update(cx, |app, cx| app.select_pinned(8, window, cx));
+                }
+            })
+            // 点击浮层外任意位置关闭历史下拉（浮层容器内点击已 stop_propagation）。
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |app, cx| {
+                        if app.history_open {
+                            app.history_open = false;
+                            app.history_sel = None;
+                            cx.notify();
+                        }
+                    })
                 }
             })
             // 外部文件拖入：设置面板打开时追加索引目录，否则转为 in: 查询词。
@@ -1434,8 +1656,9 @@ impl SearchApp {
             .gap_2()
             .child(self.session_tabs(cx, entity.clone()))
             .child(
-                // search row
+                // search row（relative 供历史下拉 anchored 定位）
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1448,6 +1671,20 @@ impl SearchApp {
                             .max_w_full(),
                     )
                     .child(
+                        Button::new("toggle-history")
+                            .label("历史")
+                            .ghost()
+                            .selected(self.history_open)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.toggle_history(window, cx);
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("open-settings").label("设置").on_click({
                             let entity = entity.clone();
                             move |_, window, cx| {
@@ -1456,7 +1693,10 @@ impl SearchApp {
                                 })
                             }
                         }),
-                    ),
+                    )
+                    .when(self.history_open, |d| {
+                        d.child(self.history_dropdown(entity.clone(), cx))
+                    }),
             )
             .child(
                 // filter row
@@ -1752,7 +1992,6 @@ impl SearchApp {
                             reverse: false,
                         };
                     }
-                    drop(s);
                     if app.maybe_search(cx) {
                         cx.notify();
                     }
@@ -2171,6 +2410,158 @@ impl SearchApp {
                     .text_color(muted)
                     .child(format!("配置文件\n{}", store::config_path().display())),
             )
+    }
+
+    /// 搜索历史/收藏下拉浮层（anchored 在搜索行下方）。
+    fn history_dropdown(&self, entity: Entity<Self>, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let sel = self.history_sel;
+
+        let mut list = div().flex().flex_col().gap(px(2.));
+        if !self.config.pinned_queries.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(6.))
+                    .pt(px(2.))
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child("收藏（Ctrl+1..9）"),
+            );
+            for (i, text) in self.config.pinned_queries.iter().enumerate() {
+                list = list.child(Self::history_entry_row(
+                    &format!("pin-{i}"),
+                    IconName::Pin,
+                    text.clone(),
+                    sel == Some(i),
+                    true,
+                    &theme,
+                    entity.clone(),
+                ));
+            }
+        }
+        if !self.config.search_history.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(6.))
+                    .pt(px(2.))
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child("最近搜索"),
+            );
+            let base = self.config.pinned_queries.len();
+            for (i, text) in self.config.search_history.iter().enumerate() {
+                list = list.child(Self::history_entry_row(
+                    &format!("hist-{i}"),
+                    IconName::Clock,
+                    text.clone(),
+                    sel == Some(base + i),
+                    false,
+                    &theme,
+                    entity.clone(),
+                ));
+            }
+        }
+
+        anchored()
+            .position_mode(AnchoredPositionMode::Local)
+            .anchor(Anchor::TopLeft)
+            .position(point(px(0.), px(42.)))
+            .child(
+                div()
+                    .id("history-pop")
+                    .w(px(620.))
+                    .max_h(px(340.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(px(8.))
+                    .p(px(6.))
+                    .shadow_lg()
+                    // 浮层内点击（含空白区）不触发 root 的「点外关闭」。
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    /// 下拉里的单条查询行：图标 + 查询词 + 行尾钉住/取消钉住按钮。
+    #[allow(clippy::too_many_arguments)]
+    fn history_entry_row(
+        base_id: &str,
+        icon: IconName,
+        text: String,
+        selected: bool,
+        is_pinned: bool,
+        theme: &Theme,
+        entity: Entity<Self>,
+    ) -> AnyElement {
+        let row = div()
+            .id(SharedString::from(format!("row-{base_id}-{text}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .map(|d| {
+                if selected {
+                    d.bg(SELECTED_BG)
+                } else {
+                    d.hover(|s| s.bg(theme.secondary))
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                let text = text.clone();
+                move |_, window, cx| {
+                    entity.update(cx, |app, cx| app.apply_query_entry(&text, window, cx));
+                }
+            })
+            .child(
+                Icon::new(icon)
+                    .small()
+                    .text_color(if is_pinned { MATCH_COLOR } else { DIM_TEXT }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13.))
+                    .child(text.clone()),
+            );
+        let (btn_icon, hint) = if is_pinned {
+            (IconName::X, "取消收藏")
+        } else {
+            (IconName::Pin, "收藏")
+        };
+        row.child(
+            div()
+                .id(SharedString::from(format!("act-{base_id}-{text}")))
+                .px(px(3.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.bg(theme.border))
+                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(SharedString::from(hint))).into())
+                .child(Icon::new(btn_icon).small())
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    if is_pinned {
+                        entity.update(cx, |app, cx| app.unpin_entry(&text, cx));
+                    } else {
+                        entity.update(cx, |app, cx| app.pin_entry(&text, cx));
+                    }
+                }),
+        )
+        .into_any_element()
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
