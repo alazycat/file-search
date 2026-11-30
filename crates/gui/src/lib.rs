@@ -2461,10 +2461,14 @@ impl SearchApp {
                     let is_dir = hit.is_dir;
                     let name = SharedString::from(hit.name.clone());
                     let parent = SharedString::from(util::parent_of(&hit.path));
-                    // 匹配高亮区间：名称列按查询词条，内容预览按 content 词
-                    // （偏移加上「行N: 」前缀的字节长度）。
-                    let name_ranges =
-                        query::highlight_ranges(&hit.name, &this.session().searched_query);
+                    // 匹配高亮区间：名称列按查询词条 + 拼音命中映射区间，内容
+                    // 预览按 content 词（偏移加上「行N: 」前缀的字节长度）。
+                    let name_ranges = query::merge_highlight_ranges({
+                        let mut rs =
+                            query::highlight_ranges(&hit.name, &this.session().searched_query);
+                        rs.extend(hit.py_ranges.iter().map(|r| r.start as usize..r.end as usize));
+                        rs
+                    });
                     let (preview, preview_ranges) = match &hit.line {
                         Some(l) => {
                             let prefix = format!("行{}: ", l.no);
@@ -2480,7 +2484,12 @@ impl SearchApp {
                             .collect();
                             (SharedString::from(text), ranges)
                         }
-                        None => (parent.clone(), Vec::new()),
+                        None => {
+                            // 路径列：普通词条命中 + in:/path: 目录前缀高亮。
+                            let ranges =
+                                query::path_ranges(&parent, &this.session().searched_query);
+                            (parent.clone(), ranges)
+                        }
                     };
                     let tip = SharedString::from(match &hit.line {
                         Some(l) => format!("{}\n行{}: {}", hit.path, l.no, l.text),
@@ -3887,6 +3896,7 @@ mod tests {
             mtime: 0,
             is_dir,
             line: None,
+            py_ranges: Vec::new(),
         };
         assert_eq!(hit_icon(&hit("", true)), IconName::Folder);
         assert_eq!(hit_icon(&hit("main.rs", false)), IconName::FileCode);

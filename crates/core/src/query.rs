@@ -566,6 +566,9 @@ pub struct Hit {
     pub is_dir: bool,
     /// 首个内容命中行（内容搜索时才有）。
     pub line: Option<LinePreview>,
+    /// 拼音命中映射回原文件名的高亮区间（字节、已合并；`py:` 与自动拼音
+    /// 通道）。内容搜索路径（锁外拿不到 index）为空。
+    pub py_ranges: Vec<std::ops::Range<u32>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -796,25 +799,31 @@ fn fuzzy_score(name: &str, pattern: &[char]) -> Option<u32> {
     fuzzy_positions(name, pattern).map(|(score, _)| score)
 }
 
+/// 在一个条目的拼音首字母串里定位查询词的首个命中（字节位置）。
+///
+/// 前缀命中返回 0，子串命中返回其位置；完全不匹配返回 None。
+fn pinyin_find(pinyin: &str, needle: &str) -> Option<usize> {
+    if pinyin.is_empty() || needle.is_empty() || needle.len() > pinyin.len() {
+        return None;
+    }
+    if pinyin.starts_with(needle) {
+        return Some(0);
+    }
+    memmem::find(pinyin.as_bytes(), needle.as_bytes())
+}
+
 /// 在一个条目的拼音首字母串里匹配查询词。
 ///
 /// 前缀匹配得分最高（文件名的拼音首字母就是 query），子串次之。
 /// 完全不匹配返回 None。
 fn pinyin_score(pinyin: &str, needle: &str) -> Option<u32> {
-    if pinyin.is_empty() || needle.is_empty() {
-        return None;
-    }
-    if needle.len() > pinyin.len() {
-        return None;
-    }
-    if pinyin.starts_with(needle) {
-        return Some(900);
-    }
-    if let Some(pos) = memmem::find(pinyin.as_bytes(), needle.as_bytes()) {
-        Some(700 - (pos.min(100) as u32))
-    } else {
-        None
-    }
+    pinyin_find(pinyin, needle).map(|pos| {
+        if pos == 0 {
+            900
+        } else {
+            700 - (pos.min(100) as u32)
+        }
+    })
 }
 
 fn term_score(name: &str, path: &str, pinyin: &str, term: &Term) -> Option<u32> {
@@ -1040,6 +1049,7 @@ pub fn search(index: &Index, q: &SearchQuery) -> SearchOutcome {
                 mtime: e.mtime,
                 is_dir: e.is_dir(),
                 line: None,
+                py_ranges: pinyin_highlight(index.name(i), index.pinyin(i), q),
             }
         })
         .collect();
@@ -1099,6 +1109,55 @@ pub fn content_ranges(text: &str, words: &[String]) -> Vec<std::ops::Range<usize
             ranges.push(pos..pos + w.len());
         }
     }
+    merge_ranges(ranges)
+}
+
+/// 拼音命中 → 原文件名字节高亮区间（与 `term_score` 的拼音参与分支一致：
+/// 显式 `py:` 词总是尝试；纯 ASCII 字母词走自动拼音加分通道）。
+/// 输出已合并、落在 char 边界上；无拼音命中时为空。
+fn pinyin_highlight(name: &str, pinyin: &str, q: &SearchQuery) -> Vec<std::ops::Range<u32>> {
+    if pinyin.is_empty() || q.terms.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for term in &q.terms {
+        let explicit = matches!(term.mode, Mode::Pinyin);
+        let auto_word = !explicit
+            && term.text.is_ascii()
+            && !term.text.is_empty()
+            && term.text.chars().all(|c| c.is_ascii_alphabetic());
+        if !(explicit || auto_word) {
+            continue;
+        }
+        if let Some(pos) = pinyin_find(pinyin, &term.text) {
+            let hit_end = pos + term.text.len();
+            ranges.extend(crate::pinyin::map_range_to_name(name, pos, hit_end));
+        }
+    }
+    merge_ranges(ranges)
+        .into_iter()
+        .map(|r| r.start as u32..r.end as u32)
+        .collect()
+}
+
+/// 父目录路径列高亮：普通词条（Substr/Regex/Fuzzy）在父目录文本中的命中，
+/// 加上 `in:`/`path:` 目录前缀——路径过滤要求命中项位于 under 之下，故父目录
+/// 以 under 开头时其字节长度即为命中区间（lower 折叠保持字节对齐）。
+pub fn path_ranges(parent: &str, q: &SearchQuery) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = highlight_ranges(parent, q);
+    if let Some(under) = &q.under {
+        if starts_with_ci(parent, under) {
+            ranges.push(0..under.len());
+        }
+    }
+    merge_ranges(ranges)
+}
+
+/// 合并高亮区间（排序 + 相邻/重叠合并），供 GUI 把多来源区间（名称列的
+/// `highlight_ranges` 与 `Hit::py_ranges`）取并集。
+pub fn merge_highlight_ranges(
+    mut ranges: Vec<std::ops::Range<usize>>,
+) -> Vec<std::ops::Range<usize>> {
     merge_ranges(ranges)
 }
 
@@ -1294,6 +1353,9 @@ pub fn content_pass(
                     no: m.line_no,
                     text: m.line,
                 }),
+                // 内容路径在锁外运行拿不到 index 的拼音串，名称列拼音高亮
+                // 留空（内容命中行本身有高亮）。
+                py_ranges: Vec::new(),
             }
         })
         .collect();
@@ -1758,9 +1820,59 @@ mod tests {
 
     #[test]
     fn highlight_glob_and_pinyin_skipped() {
-        // glob 与拼音模式没有字面映射，不高亮。
+        // glob 没有字面映射，不高亮；py: 在 highlight_ranges（字面映射通道）
+        // 中仍跳过——拼音高亮由 search 时算好的 Hit::py_ranges 补上，见下。
         assert!(ranges("main.rs", "*.rs", false).is_empty());
         assert!(ranges("项目计划.txt", "py:xmjh", false).is_empty());
+    }
+
+    #[test]
+    fn pinyin_highlight_maps_back_to_name() {
+        let mut index = Index::new();
+        index.insert(r"D:\项目\季度总结.docx", 100, 1, 0); // pinyin: jdzjdocx
+        index.insert(r"D:\项目\报告.docx", 100, 1, 0); // pinyin: bgdocx
+        // py: 显式拼音命中 → 映射回「季度总结」四字（0..12）。
+        let q = parse("py:jdzj", false);
+        let out = search(&index, &q);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].py_ranges, vec![0..12]);
+        // 自动拼音通道（纯 ASCII 短词）同样映射。
+        let q = parse("jdzj", false);
+        let out = search(&index, &q);
+        let hit = out
+            .hits
+            .iter()
+            .find(|h| h.name == "季度总结.docx")
+            .expect("拼音词应命中");
+        assert_eq!(hit.py_ranges, vec![0..12]);
+        // 非 ASCII 的 substr 词不走自动拼音通道，py 区间为空。
+        let q = parse("报告", false);
+        let out = search(&index, &q);
+        assert!(out.hits.iter().all(|h| h.py_ranges.is_empty()));
+        // ASCII 词同时是拼音串子串（docx ⊂ jdzjdocx）→ 自动通道命中并映射
+        // 回 docx 文本本身（与字面命中位置一致）。
+        let q = parse("docx", false);
+        let out = search(&index, &q);
+        let hit = out
+            .hits
+            .iter()
+            .find(|h| h.name == "季度总结.docx")
+            .expect("docx 应命中");
+        assert_eq!(hit.py_ranges, vec![13..17]);
+    }
+
+    #[test]
+    fn path_ranges_in_prefix_and_terms() {
+        // in: 目录前缀（lower 折叠保持字节对齐）+ 普通词条在父目录中的命中。
+        let q = parse(r#"in:"D:\My Work" report"#, false);
+        let ranges = path_ranges(r"D:\My Work\reports\weekly", &q);
+        assert_eq!(ranges, vec![0..10, 11..17]);
+        // 无 in: 时只有词条命中。
+        let q = parse("weekly", false);
+        assert_eq!(path_ranges(r"D:\My Work\reports\weekly", &q), vec![19..25]);
+        // 父目录不在 under 之下（path_ranges 不做过滤，仅无前缀命中）。
+        let q = parse(r#"in:"D:\Other""#, false);
+        assert!(path_ranges(r"D:\My Work\reports", &q).is_empty());
     }
 
     #[test]
