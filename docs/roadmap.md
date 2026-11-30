@@ -30,7 +30,7 @@
 | ✅ | 主题设置（浅色 / 跟随系统） | 观感 | 已完成 |
 | P2 | 右键菜单扩展 + 结果列自定义 | 交互效率 | 1 天 |
 | ✅ | 索引诊断页 | 排障与可维护性 | 已完成 |
-| P2 | 拖出（OLE DoDragDrop） | 交互效率（高风险，需真实环境验证） | 1 天 |
+| ✅ | 拖出（OLE DoDragDrop） | 交互效率（高风险，需真实环境验证） | 已完成 |
 | ✅ | 匹配高亮补全（路径列 / `py:`） | 可读性 | 已完成 |
 | P2 | 多路径拖入（`under` 多目录 OR） | 交互细节 | 0.5 天 |
 | P3 | CLI watch 模式 | 自动化集成 | 1 天 |
@@ -354,18 +354,18 @@ GUI 新增 `hit_icon` 资源可用性测试（所有分类图标都能从内嵌�
   + 图片（png/jpg/gif/webp/bmp/ico 用 gpui `img()` 异步加载，svg 除外）。选中变化
   （点击/键盘导航/切换标签/搜索）统一走 `refresh_preview`：key 变化才在后台线程重读，
   回填前校验 key 一致（快速切换丢弃过期读取）。
-- **拖放（仅拖入）**：根节点 `div().on_drop` 收 gpui 的 `FileDropEvent`
+- **拖放**：拖入——根节点 `div().on_drop` 收 gpui 的 `FileDropEvent`
   （Windows 平台把外部拖入翻译为内部 drag）。设置面板打开时把全部路径追加进
-  「索引目录」textarea；否则取首个路径（文件取父目录）生成 `in:` 词——引号包裹含空格
-  路径——并替换查询里已有的 `in:`/`path:` 词。拖出（OLE DoDragDrop）未实现，见限制。
+  「索引目录」textarea；否则收集全部路径目录（文件取父目录，去重）生成多个 `in:`
+  词（多目录 OR）——引号包裹含空格路径——并替换查询里已有的 `in:`/`path:` 词。
+  拖出——见第 16 节（独立 STA 线程 OLE DoDragDrop）。
 
 测试：core `split_tokens`（普通/引号短语/引号内空格/空引号丢弃/`in:` 带空格路径解析）、
 `read_text_preview`（UTF-8/UTF-16 BOM/GBK/二进制/缺失/空文件/0 上限）；GUI
 `SearchSession::label` 截断、`is_image_path`/`quote_token`、拖入查询词替换逻辑
 （引号 token 不被拆散、`in:` 正确解析）。
 
-已知限制：拖出（结果拖到资源管理器）需 Win32 OLE `DoDragDrop` COM 实现，未做；
-预览文本 64 KB 截断处可能出现乱码字符；目录无内容预览；svg 不渲染。
+已知限制：预览文本 64 KB 截断处可能出现乱码字符；目录无内容预览；svg 不渲染。
 
 ### 12. 搜索历史与收藏查询（已完成）
 
@@ -460,11 +460,17 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
   `Config.show_size_col / show_mtime_col / show_path_col`（`default_true`，
   旧配置回落三列全显）。
 
-### 16. 拖出（OLE DoDragDrop）（P2，高风险）
+### 16. 拖出（OLE DoDragDrop）（P2，已完成）
 
-- 结果行拖出到资源管理器复制文件：`fs_platform` 实现 `IDropSource` + `IDataObject`
-  （CF_HDROP）+ `DoDragDrop`，约 300 行 unsafe COM；gpui 的 `on_drag` 只支持应用内
-  拖拽，需在鼠标按下后接管 Win32 层。必须真实资源管理器环境验证。
+- 结果行拖出到资源管理器复制文件（`crates/platform/src/drag_out.rs`，windows crate
+  0.62 `implement` 宏实现 `IDataObject`（CF_HDROP，每次 `GetData` 分配副本）+
+  `IDropSource`（Esc 取消 / 左键释放落盘 / 默认光标），`SHCreateStdEnumFmtEtc`
+  枚举格式，`DoDragDrop` 在独立 STA 线程执行——模态循环不阻塞 gpui 主线程）。
+  触发：结果行 `on_mouse_down` 启动监视线程（15ms 轮询 `GetAsyncKeyState` +
+  `GetCursorPos`），左键保持按下且移动 ≥6px 进入拖放，直接释放静默退出——单击/
+  双击语义不受影响。
+- **必须真实资源管理器环境验证**（拖出复制、Esc 取消、与其他应用的拖放目标），
+  自动化冒烟仅覆盖启动与单击回归。
 
 ### 17. 小项（P2/P3）
 

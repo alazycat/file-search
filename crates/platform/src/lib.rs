@@ -4,6 +4,9 @@
 use std::path::PathBuf;
 
 #[cfg(windows)]
+mod drag_out;
+
+#[cfg(windows)]
 mod win {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
@@ -222,6 +225,32 @@ pub fn open_with_editor(path: &str) -> Result<(), String> {
 /// 在目录打开终端（Windows Terminal 优先，回退 cmd）。
 pub fn open_terminal(dir: &str) -> Result<(), String> {
     win::open_terminal(dir)
+}
+
+/// 结果行拖出：OLE `DoDragDrop` 把文件拖给目标（资源管理器复制）。
+/// 异步启动——在独立 STA 线程执行，立即返回启动结果。
+pub fn drag_out(paths: &[String]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        drag_out::drag_out(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Err("not supported on this platform".into())
+    }
+}
+
+/// 结果行按下即启动拖出监视（platform 内部轮询鼠标；移动超阈值进入 OLE 拖放）。
+pub fn begin_drag_out(path: String) {
+    #[cfg(windows)]
+    {
+        drag_out::begin_drag_out(path);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 pub fn is_elevated() -> bool {

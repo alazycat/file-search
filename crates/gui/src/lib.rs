@@ -2636,6 +2636,7 @@ impl SearchApp {
                     let show_mtime = this.config.show_mtime_col && hit.mtime != 0;
                     let size_text = util::human_size(hit.size);
                     let mtime_text = util::format_unix_time(hit.mtime);
+                    let drag_path = hit.path.clone();
                     let click_entity = entity.clone();
                     let open_entity = entity.clone();
                     let reveal_entity = entity.clone();
@@ -2657,6 +2658,10 @@ impl SearchApp {
                             .overflow_hidden()
                             .when(selected == i, |d| d.bg(SELECTED_BG))
                             .when(selected != i, |d| d.hover(|s| s.bg(theme.secondary)))
+                            // 按下即启动拖出监视：保持按下并移动 → OLE 拖出到资源管理器。
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                platform::begin_drag_out(drag_path.clone());
+                            })
                             .on_click(move |event: &ClickEvent, window, cx| {
                                 click_entity.update(cx, |app, cx| {
                                     app.session_mut().selected = i;
