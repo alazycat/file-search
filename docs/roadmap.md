@@ -24,7 +24,9 @@
 | ✅ | Workspace 化重构（参考 codex-rs 架构） | 可维护性：分层 crate、依赖单向 | 已完成 |
 | ✅ | GUI 迁移到 gpui-kit（GPUI GPU 渲染） | 现代渲染栈、组件库生态 | 已完成 |
 | ✅ | 文件图标与匹配高亮 | 观感与可读性 | 已完成 |
-| P2 | 全局热键 + 托盘 + 开机自启 | 常驻工具形态 | 2 天 |
+| ✅ | 全局热键（呼出/隐藏主窗口） | 常驻工具形态 | 已完成 |
+| ✅ | 开机自启（HKCU Run + 设置开关） | 常驻工具形态 | 已完成 |
+| P2 | 托盘（最小化到托盘 / 右键菜单 / 单实例） | 常驻工具形态 | 1 天 |
 | ✅ | 多标签搜索 / 预览面板 / 拖放 | 交互效率 | 已完成 |
 | ✅ | 搜索历史与收藏查询 | 高频刚需 | 已完成 |
 | ✅ | 主题设置（浅色 / 跟随系统） | 观感 | 已完成 |
@@ -435,11 +437,18 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
 
 ### 14. 全局热键 + 托盘 + 开机自启（P2）
 
-- **全局热键**：`fs_platform` 封装 `RegisterHotKey`（如 `Alt+Space` 唤起/隐藏主窗口）。
-  gpui 无全局热键 API，需在平台层建隐藏消息窗口接收 `WM_HOTKEY` 并转发给 GUI。
-- **托盘**：Win32 `Shell_NotifyIconW`，左键唤起、右键菜单（显示主窗口 / 立即重建索引 /
-  退出）；托盘消息同样经隐藏窗口转发。gpui 无原生托盘支持。
-- **开机自启**：写 `HKCU\...\CurrentVersion\Run`（设置面板开关）。
+- **全局热键（已完成）**：`fs_platform::register_global_hotkey`（crates/platform/src/hotkey.rs）——
+  独立线程 `RegisterHotKey(NULL, ...)` + `GetMessageW` 循环收 `WM_HOTKEY`，回调直接用
+  Win32 `FindWindowW`（标题「文件搜索」）+ `ShowWindow` / `SetForegroundWindow` 切换主窗口，
+  完全绕开 gpui 实体（无跨线程唤醒问题）。热键描述字符串（`ctrl+alt+f` 等）由
+  `parse_hotkey` 解析（必须含修饰键，避免抢占普通按键）；设置面板可改，换键时向旧线程
+  `PostThreadMessageW(WM_QUIT)` 自动注销重注册。`Config::hotkey` 持久化
+  （默认 `ctrl+alt+f`，旧配置兼容回落默认值）。
+- **开机自启（已完成）**：写 `HKCU\...\CurrentVersion\Run` 值 `FileSearch` = 当前 exe 路径；
+  `Config::launch_on_startup` 持久化，设置面板开关，保存即时生效；启动时按配置同步
+  （幂等自愈：配置为 false 时清理残留注册表值）。
+- **托盘（待办）**：Win32 `Shell_NotifyIconW`，左键唤起、右键菜单（显示主窗口 / 立即重建索引 /
+  退出）；托盘消息需隐藏窗口转发。gpui 无原生托盘支持。
 - 关闭按钮改为「最小化到托盘」（设置可改回退出）；命名 mutex 单实例，
   二次启动唤起已有窗口。
 

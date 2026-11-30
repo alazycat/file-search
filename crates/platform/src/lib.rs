@@ -2,9 +2,23 @@
 //! and "reveal in Explorer".
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(windows)]
 mod drag_out;
+
+#[cfg(windows)]
+mod hotkey;
+
+/// 全局热键解析为 `(修饰键, 虚拟键码)`（设置校验复用）。
+#[cfg(windows)]
+pub use hotkey::parse_hotkey;
+
+/// 非 Windows 平台不支持全局热键（保持 GUI 代码平台无关）。
+#[cfg(not(windows))]
+pub fn parse_hotkey(_hotkey: &str) -> Result<(u32, u32), String> {
+    Err("not supported on this platform".into())
+}
 
 #[cfg(windows)]
 mod win {
@@ -250,6 +264,55 @@ pub fn begin_drag_out(path: String) {
     #[cfg(not(windows))]
     {
         let _ = path;
+    }
+}
+
+/// 注册全局热键（换键自动注销旧的；回调在热键线程执行）。
+pub fn register_global_hotkey(
+    hotkey: &str,
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        hotkey::register_global_hotkey(hotkey, on_toggle)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hotkey, on_toggle);
+        Err("not supported on this platform".into())
+    }
+}
+
+/// 切换主窗口可见性（热键回调内直接调用）。
+pub fn toggle_main_window() {
+    #[cfg(windows)]
+    {
+        hotkey::toggle_main_window();
+    }
+}
+
+/// 设置开机自启（HKCU Run 键）。
+pub fn set_launch_on_startup(enable: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        hotkey::set_launch_on_startup(enable)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Err("not supported on this platform".into())
+    }
+}
+
+/// 当前是否已启用开机自启。
+pub fn launch_on_startup_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        hotkey::launch_on_startup_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 

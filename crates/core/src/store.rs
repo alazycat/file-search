@@ -56,11 +56,21 @@ pub struct Config {
     /// 结果行父目录/内容列显隐（关闭后名称列撑满整行）。
     #[serde(default = "default_true")]
     pub show_path_col: bool,
+    /// 全局热键描述（呼出/隐藏主窗口），如 "ctrl+alt+f"。
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// 开机自启（HKCU Run 键）。
+    pub launch_on_startup: bool,
 }
 
 /// serde 旧配置回落值：三列全部显示。
 fn default_true() -> bool {
     true
+}
+
+/// serde 热键默认值。
+fn default_hotkey() -> String {
+    "ctrl+alt+f".to_string()
 }
 
 impl Default for Config {
@@ -85,6 +95,8 @@ impl Default for Config {
             show_size_col: true,
             show_mtime_col: true,
             show_path_col: true,
+            hotkey: default_hotkey(),
+            launch_on_startup: false,
         }
     }
 }
@@ -685,6 +697,9 @@ mod tests {
         assert!(old.show_size_col);
         assert!(old.show_mtime_col);
         assert!(old.show_path_col);
+        // 热键缺省回落 ctrl+alt+f，自启缺省关闭。
+        assert_eq!(old.hotkey, "ctrl+alt+f");
+        assert!(!old.launch_on_startup);
         // 写入后再读回，字段都保留。
         let mut c = Config::default();
         c.preview_visible = true;
@@ -692,12 +707,16 @@ mod tests {
         c.show_size_col = false;
         c.show_mtime_col = false;
         c.show_path_col = false;
+        c.hotkey = "alt+space".to_string();
+        c.launch_on_startup = true;
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(back.preview_visible);
         assert_eq!(back.preview_width, Some(412.5));
         assert!(!back.show_size_col);
         assert!(!back.show_mtime_col);
         assert!(!back.show_path_col);
+        assert_eq!(back.hotkey, "alt+space");
+        assert!(back.launch_on_startup);
     }
 
     #[test]

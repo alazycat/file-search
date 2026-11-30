@@ -154,6 +154,20 @@ pub fn run() {
             // so no framework-specific callback is needed here.
             service::scan::start(store.clone(), None);
 
+            // 全局热键：回调直接 Win32 切换主窗口（不依赖 gpui 实体，无跨线程问题）；
+            // 开机自启与配置双向同步（幂等自愈）。
+            {
+                let hotkey = store.config.read().hotkey.clone();
+                let autostart = store.config.read().launch_on_startup;
+                let toggle: Arc<dyn Fn() + Send + Sync> = Arc::new(platform::toggle_main_window);
+                if let Err(err) = platform::register_global_hotkey(&hotkey, toggle) {
+                    eprintln!("全局热键注册失败: {err}");
+                }
+                if let Err(err) = platform::set_launch_on_startup(autostart) {
+                    eprintln!("开机自启同步失败: {err}");
+                }
+            }
+
             let bounds = Bounds::centered(None, size(px(initial_size.0), px(initial_size.1)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -174,6 +188,7 @@ pub fn run() {
                 let settings_roots = cx.new(|cx| TextareaState::new(window, cx));
                 let settings_excludes = cx.new(|cx| TextareaState::new(window, cx));
                 let settings_limit = cx.new(|cx| InputState::new(window, cx));
+                let settings_hotkey = cx.new(|cx| InputState::new(window, cx));
                 cx.new(|cx| {
                     SearchApp::new(
                         store_for_app,
@@ -181,6 +196,7 @@ pub fn run() {
                         settings_roots,
                         settings_excludes,
                         settings_limit,
+                        settings_hotkey,
                         window,
                         cx,
                     )
@@ -426,6 +442,10 @@ pub struct SearchApp {
     settings_roots: Entity<TextareaState>,
     settings_excludes: Entity<TextareaState>,
     settings_limit: Entity<InputState>,
+    /// 设置面板暂存：全局热键描述。
+    settings_hotkey: Entity<InputState>,
+    /// 设置面板暂存：开机自启。
+    settings_autostart: bool,
     settings_skip_system: bool,
     settings_use_mft: bool,
     /// 设置面板暂存：结果行大小列显隐。
@@ -480,12 +500,16 @@ impl SearchApp {
         settings_roots: Entity<TextareaState>,
         settings_excludes: Entity<TextareaState>,
         settings_limit: Entity<InputState>,
+        settings_hotkey: Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let config = store.config_snapshot();
         settings_limit.update(cx, |state, cx| {
             state.set_value(config.limit.to_string(), window, cx);
+        });
+        settings_hotkey.update(cx, |state, cx| {
+            state.set_value(config.hotkey.clone(), window, cx);
         });
 
         cx.subscribe_in(&query_input, window, |this, input, event, window, cx| match event {
@@ -524,6 +548,7 @@ impl SearchApp {
         Self {
             settings_skip_system: config.skip_system_dirs,
             settings_use_mft: config.use_mft,
+            settings_autostart: config.launch_on_startup,
             settings_show_size: config.show_size_col,
             settings_show_mtime: config.show_mtime_col,
             settings_show_path: config.show_path_col,
@@ -535,6 +560,7 @@ impl SearchApp {
             settings_roots,
             settings_excludes,
             settings_limit,
+            settings_hotkey,
             tab: Tab::Search,
             clean: CleanState {
                 expanded: HashSet::from(["safe", "review", "large", "dirs", "apps", "data"]),
@@ -1320,6 +1346,11 @@ impl SearchApp {
         self.settings_show_size = self.config.show_size_col;
         self.settings_show_mtime = self.config.show_mtime_col;
         self.settings_show_path = self.config.show_path_col;
+        self.settings_autostart = self.config.launch_on_startup;
+        let hotkey_text = self.config.hotkey.clone();
+        self.settings_hotkey.update(cx, |state, cx| {
+            state.set_value(hotkey_text, window, cx);
+        });
         self.show_settings = true;
         cx.notify();
     }
@@ -1348,6 +1379,11 @@ impl SearchApp {
             .trim()
             .parse::<usize>()
             .unwrap_or(self.config.limit);
+        let hotkey_text = self.settings_hotkey.read(cx).value().trim().to_string();
+        if let Err(err) = platform::parse_hotkey(&hotkey_text) {
+            window.push_notification(Notification::warning(format!("全局热键无效: {err}")), cx);
+            return;
+        }
         let mut config = self.store.config_snapshot();
         config.roots = roots;
         config.excludes = excludes;
@@ -1359,12 +1395,22 @@ impl SearchApp {
         config.show_size_col = self.settings_show_size;
         config.show_mtime_col = self.settings_show_mtime;
         config.show_path_col = self.settings_show_path;
+        config.hotkey = hotkey_text;
+        config.launch_on_startup = self.settings_autostart;
         self.use_mft = self.settings_use_mft;
         *self.store.config.write() = config.clone();
         self.limit = config.limit;
         self.config = config.clone();
         if let Err(err) = config.save() {
             window.push_notification(Notification::error(format!("配置保存失败: {err}")), cx);
+        }
+        // 热键与开机自启即时生效（换键时内部自动注销旧线程）。
+        let toggle: Arc<dyn Fn() + Send + Sync> = Arc::new(platform::toggle_main_window);
+        if let Err(err) = platform::register_global_hotkey(&config.hotkey, toggle) {
+            window.push_notification(Notification::warning(format!("全局热键注册失败: {err}")), cx);
+        }
+        if let Err(err) = platform::set_launch_on_startup(config.launch_on_startup) {
+            window.push_notification(Notification::error(format!("开机自启设置失败: {err}")), cx);
         }
         self.store.rebuild(None);
         self.show_settings = false;
@@ -2944,6 +2990,28 @@ impl SearchApp {
                     .child(field_label("最大结果数", muted))
                     .child(Input::new(&self.settings_limit).w(px(90.))),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(field_label("全局热键", muted))
+                    .child(Input::new(&self.settings_hotkey).w(px(140.))),
+            )
+            .child(field_label("呼出/隐藏主窗口，如 ctrl+alt+f", muted))
+            .child({
+                let entity = entity.clone();
+                Checkbox::new("launch-on-startup")
+                    .checked(self.settings_autostart)
+                    .label("开机自动启动")
+                    .on_click(move |checked, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.settings_autostart = *checked;
+                            cx.notify();
+                        })
+                    })
+            })
             .child({
                 // 主题三态循环按钮（gpui-component 的 Select 为 delegate 黑盒，
                 // 三选项用循环按钮更轻）。
