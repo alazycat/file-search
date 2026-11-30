@@ -754,6 +754,47 @@ impl SearchApp {
         cx.notify();
     }
 
+    /// 复制文件名到剪贴板。
+    fn copy_name(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
+            return;
+        };
+        let name = hit.name.clone();
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(name));
+        window.push_notification(Notification::success("已复制文件名"), cx);
+        cx.notify();
+    }
+
+    /// 用默认编辑器打开选中项（edit verb，无编辑关联回退默认程序）。
+    fn open_with_editor(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
+            return;
+        };
+        let path = hit.path.clone();
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
+        if let Err(err) = platform::open_with_editor(&path) {
+            window.push_notification(Notification::error(format!("无法打开编辑器: {err}")), cx);
+        }
+        cx.notify();
+    }
+
+    /// 在选中项的父目录打开终端（Windows Terminal 优先，回退 cmd）。
+    fn open_terminal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.session().outcome.hits.get(index) else {
+            return;
+        };
+        let dir = util::parent_of(&hit.path).to_string();
+        self.session_mut().selected = index;
+        self.refresh_preview(cx);
+        if let Err(err) = platform::open_terminal(&dir) {
+            window.push_notification(Notification::error(format!("无法打开终端: {err}")), cx);
+        }
+        cx.notify();
+    }
+
     fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.history_open {
             self.history_open = false;
@@ -2567,6 +2608,9 @@ impl SearchApp {
                     let open_entity = entity.clone();
                     let reveal_entity = entity.clone();
                     let copy_entity = entity.clone();
+                    let editor_entity = entity.clone();
+                    let term_entity = entity.clone();
+                    let name_entity = entity.clone();
 
                     rows.push(
                         div()
@@ -2617,11 +2661,41 @@ impl SearchApp {
                                     }),
                                 )
                                 .item(
+                                    PopupMenuItem::new("用编辑器打开").on_click({
+                                        let entity = editor_entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.open_with_editor(i, window, cx);
+                                            })
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("在终端中打开").on_click({
+                                        let entity = term_entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.open_terminal(i, window, cx);
+                                            })
+                                        }
+                                    }),
+                                )
+                                .item(
                                     PopupMenuItem::new("复制路径").on_click({
                                         let entity = copy_entity.clone();
                                         move |_, window, cx| {
                                             entity.update(cx, |app, cx| {
                                                 app.copy_path(i, window, cx);
+                                            })
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("复制文件名").on_click({
+                                        let entity = name_entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |app, cx| {
+                                                app.copy_name(i, window, cx);
                                             })
                                         }
                                     }),

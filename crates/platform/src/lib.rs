@@ -100,6 +100,60 @@ mod win {
             .map(|v| v != 0)
             .unwrap_or(false)
     }
+
+    /// 用默认编辑器打开文件：ShellExecuteW verb `edit`（关联了编辑器的类型
+    /// 直接进编辑器）；无 edit 关联（返回值 ≤32）时回退 `open`（默认程序）。
+    pub fn open_with_editor(path: &str) -> Result<(), String> {
+        let file = wide(path);
+        let edit = wide("edit");
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                edit.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            return Ok(());
+        }
+        let open = wide("open");
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("打开失败 (code {})", ret as isize))
+        }
+    }
+
+    /// 在目录中打开终端：优先 Windows Terminal（`wt -d <dir>`，app execution
+    /// alias 在 PATH 中）；wt 不可用时回退 cmd 并保持窗口定位到该目录。
+    pub fn open_terminal(dir: &str) -> Result<(), String> {
+        if std::process::Command::new("wt")
+            .arg("-d")
+            .arg(dir)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/K cd /d \"{dir}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动终端: {e}"))
+    }
 }
 
 #[cfg(not(windows))]
@@ -124,6 +178,14 @@ mod win {
 
     pub fn apps_use_light_theme() -> bool {
         false
+    }
+
+    pub fn open_with_editor(_path: &str) -> Result<(), String> {
+        Err("not supported on this platform".into())
+    }
+
+    pub fn open_terminal(_dir: &str) -> Result<(), String> {
+        Err("not supported on this platform".into())
     }
 }
 
@@ -150,6 +212,16 @@ pub fn relaunch_elevated() -> Result<(), String> {
 /// 键不存在或读取失败时返回 false（按深色处理）。
 pub fn apps_use_light_theme() -> bool {
     win::apps_use_light_theme()
+}
+
+/// 用默认编辑器打开文件（edit verb，无关联回退默认程序）。
+pub fn open_with_editor(path: &str) -> Result<(), String> {
+    win::open_with_editor(path)
+}
+
+/// 在目录打开终端（Windows Terminal 优先，回退 cmd）。
+pub fn open_terminal(dir: &str) -> Result<(), String> {
+    win::open_terminal(dir)
 }
 
 pub fn is_elevated() -> bool {

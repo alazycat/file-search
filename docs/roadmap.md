@@ -450,8 +450,11 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
   "system" 在启动与保存时读注册表 `AppsUseLightTheme`（`fs_platform::apps_use_light_theme`，
   winreg）解析为 Light/Dark；保存设置后 `Theme::change` 即时生效。运行中不监听系统
   主题变化（不实时跟随，切系统主题后重开应用或重新保存设置生效）。
-- **右键菜单扩展**：用默认编辑器打开（`ShellExecute` verb）、在命中路径父目录打开
-  终端（wt/cmd）、复制文件名。
+- **右键菜单扩展（已完成）**：结果行右键菜单从 3 项扩到 6 项——新增「用编辑器打开」
+  （`ShellExecuteW` verb `edit`，无编辑关联时回退 `open` 默认程序）、「在终端中打开」
+  （Windows Terminal `wt -d <父目录>` 优先，wt 不可用回退 `cmd /K cd /d`）、
+  「复制文件名」（与复制路径同走剪贴板）。platform 层新增 `open_with_editor` /
+  `open_terminal`（crates/platform/src/lib.rs）。
 - **结果列自定义**：大小 / 修改时间 / 路径列的显示开关——面向不使用预览面板的用户。
 
 ### 16. 拖出（OLE DoDragDrop）（P2，高风险）
