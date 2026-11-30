@@ -45,6 +45,8 @@ pub struct Config {
     pub search_history: Vec<String>,
     /// Pinned queries shown as favorites; the query text doubles as its name.
     pub pinned_queries: Vec<String>,
+    /// UI theme: "dark" | "light" | "system" (resolve via registry at startup).
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -65,6 +67,7 @@ impl Default for Config {
             preview_width: None,
             search_history: Vec::new(),
             pinned_queries: Vec::new(),
+            theme: "dark".to_string(),
         }
     }
 }

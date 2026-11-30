@@ -83,6 +83,23 @@ mod win {
             Err(format!("提权启动失败 (code {})", ret as isize))
         }
     }
+
+    pub fn apps_use_light_theme() -> bool {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let themes = match hkcu.open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            KEY_READ,
+        ) {
+            Ok(k) => k,
+            Err(_) => return false,
+        };
+        themes
+            .get_value::<u32, _>("AppsUseLightTheme")
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(not(windows))]
@@ -104,6 +121,10 @@ mod win {
     pub fn relaunch_elevated() -> Result<(), String> {
         Err("not supported on this platform".into())
     }
+
+    pub fn apps_use_light_theme() -> bool {
+        false
+    }
 }
 
 pub fn fixed_drives() -> Vec<PathBuf> {
@@ -123,6 +144,12 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
 /// Restart the app elevated (UAC prompt) to enable MFT indexing.
 pub fn relaunch_elevated() -> Result<(), String> {
     win::relaunch_elevated()
+}
+
+/// 用户偏好应用使用浅色主题（`HKCU\...\Themes\Personalize\AppsUseLightTheme`）。
+/// 键不存在或读取失败时返回 false（按深色处理）。
+pub fn apps_use_light_theme() -> bool {
+    win::apps_use_light_theme()
 }
 
 pub fn is_elevated() -> bool {

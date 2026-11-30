@@ -100,6 +100,7 @@ actions!(
 
 pub fn run() {
     let config = Config::load();
+    let theme_choice = ThemeChoice::parse(&config.theme);
     let store = Arc::new(IndexStore::new(config.clone()));
     let initial_size = restore_size(&config);
 
@@ -108,7 +109,8 @@ pub fn run() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
 
-            Theme::change(ThemeMode::Dark, None, cx);
+            // 深色/浅色/跟随系统（system 按注册表 AppsUseLightTheme 解析）。
+            Theme::change(theme_choice.resolve(), None, cx);
             Theme::update(cx, |theme| {
                 theme.font_size = px(14.);
             });
@@ -227,6 +229,65 @@ enum Tab {
     Search,
     Clean,
     Diag,
+}
+
+/// 设置面板的主题选择（持久化为字符串；system 在启动/保存时按注册表解析）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeChoice {
+    fn parse(s: &str) -> Self {
+        match s {
+            "light" => Self::Light,
+            "system" => Self::System,
+            _ => Self::Dark,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+            Self::System => "跟随系统",
+        }
+    }
+
+    /// 设置面板按钮的循环切换顺序。
+    fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::System,
+            Self::System => Self::Dark,
+        }
+    }
+
+    /// 解析为实际 ThemeMode：system 读注册表（键缺失/读取失败按深色）。
+    fn resolve(self) -> ThemeMode {
+        match self {
+            Self::Dark => ThemeMode::Dark,
+            Self::Light => ThemeMode::Light,
+            Self::System => {
+                if platform::apps_use_light_theme() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                }
+            }
+        }
+    }
 }
 
 /// 结果列表分组方式（纯展示，不参与搜索）。
@@ -398,6 +459,8 @@ pub struct SearchApp {
     show_settings: bool,
     use_mft: bool,
     elevated: bool,
+    /// 设置面板暂存的主题选择（保存时持久化并即时生效）。
+    settings_theme: ThemeChoice,
 
     config: Config,
     last_size_save: Instant,
@@ -486,6 +549,7 @@ impl SearchApp {
             diag_cache_pending: false,
             diag_message: None,
             show_settings: false,
+            settings_theme: ThemeChoice::parse(&config.theme),
             config,
             last_size_save: Instant::now(),
         }
@@ -1191,6 +1255,7 @@ impl SearchApp {
         });
         self.settings_skip_system = self.config.skip_system_dirs;
         self.settings_use_mft = self.config.use_mft;
+        self.settings_theme = ThemeChoice::parse(&self.config.theme);
         self.show_settings = true;
         cx.notify();
     }
@@ -1226,6 +1291,7 @@ impl SearchApp {
         config.limit = limit.clamp(50, 5000);
         config.fuzzy = self.session().fuzzy;
         config.use_mft = self.settings_use_mft;
+        config.theme = self.settings_theme.as_str().to_string();
         self.use_mft = self.settings_use_mft;
         *self.store.config.write() = config.clone();
         self.limit = config.limit;
@@ -1235,6 +1301,8 @@ impl SearchApp {
         }
         self.store.rebuild(None);
         self.show_settings = false;
+        // 主题选择即时生效（跟随系统按当前注册表值解析一次）。
+        Theme::change(self.settings_theme.resolve(), None, cx);
         window.push_notification(Notification::success("已开始重建索引"), cx);
         cx.notify();
     }
@@ -2699,6 +2767,29 @@ impl SearchApp {
                     .child(Input::new(&self.settings_limit).w(px(90.))),
             )
             .child({
+                // 主题三态循环按钮（gpui-component 的 Select 为 delegate 黑盒，
+                // 三选项用循环按钮更轻）。
+                let entity = entity.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(field_label("主题", muted))
+                    .child(
+                        Button::new("theme-choice")
+                            .label(format!("{}（点击切换）", self.settings_theme.label()))
+                            .ghost()
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |app, cx| {
+                                    app.settings_theme = app.settings_theme.next();
+                                    cx.notify();
+                                })
+                            }),
+                    )
+            })
+            .child({
                 let entity = entity.clone();
                 Button::new("save-settings")
                     .label("保存并重建索引")
@@ -3975,5 +4066,24 @@ mod tests {
         assert_eq!(source_label(IndexSource::Mixed), "混合（部分卷 MFT + 部分遍历）");
         assert_eq!(usn_label(true, 0), "已确认新鲜（累计 0 批次）");
         assert_eq!(usn_label(false, 12), "未确认/不可用（累计 12 批次）");
+    }
+
+    #[test]
+    fn theme_choice_parse_cycle_and_resolve() {
+        // 解析：未知/缺失值回落深色（旧配置兼容）。
+        assert_eq!(ThemeChoice::parse("dark"), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::parse("light"), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::parse("system"), ThemeChoice::System);
+        assert_eq!(ThemeChoice::parse(""), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::parse("nonsense"), ThemeChoice::Dark);
+        // 循环切换三态闭合。
+        assert_eq!(ThemeChoice::Dark.next(), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::Light.next(), ThemeChoice::System);
+        assert_eq!(ThemeChoice::System.next(), ThemeChoice::Dark);
+        // 显式深色/浅色直接映射；system 依赖注册表不在单测范围。
+        assert_eq!(ThemeChoice::Dark.resolve(), ThemeMode::Dark);
+        assert_eq!(ThemeChoice::Light.resolve(), ThemeMode::Light);
+        // 持久化字符串往返。
+        assert_eq!(ThemeChoice::parse(ThemeChoice::System.as_str()), ThemeChoice::System);
     }
 }
