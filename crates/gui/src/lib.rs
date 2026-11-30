@@ -358,6 +358,8 @@ pub struct SearchApp {
     preview: PreviewState,
     /// 预览面板宽度（px；on_resize 实时更新，随窗口尺寸/开关预览持久化）。
     preview_width: f32,
+    /// 拖动结束后的去抖落盘定时器是否已挂起（拖动期间只挂一个）。
+    preview_save_pending: bool,
 
     limit: usize,
 
@@ -430,6 +432,7 @@ impl SearchApp {
                 text: None,
             },
             preview_width,
+            preview_save_pending: false,
             show_settings: false,
             config,
             last_size_save: Instant::now(),
@@ -1571,16 +1574,33 @@ impl SearchApp {
                                     let entity = entity.clone();
                                     move |state, _window, cx| {
                                         // 预览面板是组内第 2 个（下标 1）；只更新
-                                        // 内存，磁盘持久化由 save_window_size /
-                                        // 开关预览兜底。
+                                        // 内存，落盘走下面的去抖定时器（拖动结束后
+                                        // 窗口静止不再渲染，save_window_size 的
+                                        // 3 秒节流会错过最后一帧，必须主动保存）。
                                         let width = state
                                             .read(cx)
                                             .sizes()
                                             .get(1)
                                             .map(|p| f32::from(*p))
                                             .unwrap_or(320.);
-                                        entity.update(cx, |app, _cx| {
+                                        entity.update(cx, |app, cx| {
                                             app.preview_width = width;
+                                            if app.preview_save_pending {
+                                                return;
+                                            }
+                                            app.preview_save_pending = true;
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_secs(2))
+                                                    .await;
+                                                let _ = this.update(cx, |app, _cx| {
+                                                    app.preview_save_pending = false;
+                                                    app.config.preview_width =
+                                                        Some(app.preview_width);
+                                                    let _ = app.config.save();
+                                                });
+                                            })
+                                            .detach();
                                         });
                                     }
                                 }),
