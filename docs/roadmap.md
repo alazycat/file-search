@@ -455,7 +455,11 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
   （Windows Terminal `wt -d <父目录>` 优先，wt 不可用回退 `cmd /K cd /d`）、
   「复制文件名」（与复制路径同走剪贴板）。platform 层新增 `open_with_editor` /
   `open_terminal`（crates/platform/src/lib.rs）。
-- **结果列自定义**：大小 / 修改时间 / 路径列的显示开关——面向不使用预览面板的用户。
+- **结果列自定义（已完成）**：结果行新增「大小」（右对齐，目录不显示）与「修改时间」
+  （mtime=0 不显示）两列；设置面板新增「结果列显示」组——大小 / 修改时间 /
+  路径（内容）三个开关，关闭路径列后名称占满整行。配置持久化于
+  `Config.show_size_col / show_mtime_col / show_path_col`（`default_true`，
+  旧配置回落三列全显）。
 
 ### 16. 拖出（OLE DoDragDrop）（P2，高风险）
 

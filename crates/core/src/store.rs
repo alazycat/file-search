@@ -47,6 +47,20 @@ pub struct Config {
     pub pinned_queries: Vec<String>,
     /// UI theme: "dark" | "light" | "system" (resolve via registry at startup).
     pub theme: String,
+    /// 结果行「大小」列显隐（面向不用预览面板的用户）。
+    #[serde(default = "default_true")]
+    pub show_size_col: bool,
+    /// 结果行「修改时间」列显隐。
+    #[serde(default = "default_true")]
+    pub show_mtime_col: bool,
+    /// 结果行父目录/内容列显隐（关闭后名称列撑满整行）。
+    #[serde(default = "default_true")]
+    pub show_path_col: bool,
+}
+
+/// serde 旧配置回落值：三列全部显示。
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -68,6 +82,9 @@ impl Default for Config {
             search_history: Vec::new(),
             pinned_queries: Vec::new(),
             theme: "dark".to_string(),
+            show_size_col: true,
+            show_mtime_col: true,
+            show_path_col: true,
         }
     }
 }
@@ -664,13 +681,23 @@ mod tests {
             serde_json::from_str(r#"{"roots": ["C:\\"], "limit": 500}"#).unwrap();
         assert!(!old.preview_visible);
         assert_eq!(old.preview_width, None);
-        // 写入后再读回，两个字段都保留。
+        // 结果列显隐缺省回落：三列全部显示（default_true）。
+        assert!(old.show_size_col);
+        assert!(old.show_mtime_col);
+        assert!(old.show_path_col);
+        // 写入后再读回，字段都保留。
         let mut c = Config::default();
         c.preview_visible = true;
         c.preview_width = Some(412.5);
+        c.show_size_col = false;
+        c.show_mtime_col = false;
+        c.show_path_col = false;
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(back.preview_visible);
         assert_eq!(back.preview_width, Some(412.5));
+        assert!(!back.show_size_col);
+        assert!(!back.show_mtime_col);
+        assert!(!back.show_path_col);
     }
 
     #[test]

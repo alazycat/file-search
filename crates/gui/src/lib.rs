@@ -428,6 +428,12 @@ pub struct SearchApp {
     settings_limit: Entity<InputState>,
     settings_skip_system: bool,
     settings_use_mft: bool,
+    /// 设置面板暂存：结果行大小列显隐。
+    settings_show_size: bool,
+    /// 设置面板暂存：结果行修改时间列显隐。
+    settings_show_mtime: bool,
+    /// 设置面板暂存：结果行父目录/内容列显隐。
+    settings_show_path: bool,
 
     tab: Tab,
     clean: CleanState,
@@ -518,6 +524,9 @@ impl SearchApp {
         Self {
             settings_skip_system: config.skip_system_dirs,
             settings_use_mft: config.use_mft,
+            settings_show_size: config.show_size_col,
+            settings_show_mtime: config.show_mtime_col,
+            settings_show_path: config.show_path_col,
             use_mft: config.use_mft,
             elevated: platform::is_elevated(),
             limit: config.limit,
@@ -1297,6 +1306,9 @@ impl SearchApp {
         self.settings_skip_system = self.config.skip_system_dirs;
         self.settings_use_mft = self.config.use_mft;
         self.settings_theme = ThemeChoice::parse(&self.config.theme);
+        self.settings_show_size = self.config.show_size_col;
+        self.settings_show_mtime = self.config.show_mtime_col;
+        self.settings_show_path = self.config.show_path_col;
         self.show_settings = true;
         cx.notify();
     }
@@ -1333,6 +1345,9 @@ impl SearchApp {
         config.fuzzy = self.session().fuzzy;
         config.use_mft = self.settings_use_mft;
         config.theme = self.settings_theme.as_str().to_string();
+        config.show_size_col = self.settings_show_size;
+        config.show_mtime_col = self.settings_show_mtime;
+        config.show_path_col = self.settings_show_path;
         self.use_mft = self.settings_use_mft;
         *self.store.config.write() = config.clone();
         self.limit = config.limit;
@@ -2604,6 +2619,12 @@ impl SearchApp {
                         Some(l) => format!("{}\n行{}: {}", hit.path, l.no, l.text),
                         None => hit.path.clone(),
                     });
+                    // 结果列显隐（设置面板配置）。大小列目录不显示；mtime=0 无效不显示。
+                    let show_path = this.config.show_path_col;
+                    let show_size = this.config.show_size_col && !is_dir;
+                    let show_mtime = this.config.show_mtime_col && hit.mtime != 0;
+                    let size_text = util::human_size(hit.size);
+                    let mtime_text = util::format_unix_time(hit.mtime);
                     let click_entity = entity.clone();
                     let open_entity = entity.clone();
                     let reveal_entity = entity.clone();
@@ -2708,8 +2729,13 @@ impl SearchApp {
                             )
                             .child(
                                 div()
-                                    .w(relative(0.42))
-                                    .min_w(px(110.))
+                                    .map(|d| {
+                                        if show_path {
+                                            d.w(relative(0.42)).min_w(px(110.))
+                                        } else {
+                                            d.flex_1()
+                                        }
+                                    })
                                     .mx(px(8.))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -2721,19 +2747,44 @@ impl SearchApp {
                                         theme.foreground,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(styled_text(
-                                        preview,
-                                        preview_ranges,
-                                        theme.font_family.clone(),
-                                        px(12.),
-                                        theme.muted_foreground,
-                                    )),
-                            )
+                            .when(show_path, |d| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(styled_text(
+                                            preview,
+                                            preview_ranges,
+                                            theme.font_family.clone(),
+                                            px(12.),
+                                            theme.muted_foreground,
+                                        )),
+                                )
+                            })
+                            .when(show_size, |d| {
+                                d.child(
+                                    div()
+                                        .min_w(px(72.))
+                                        .justify_end()
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(size_text.clone()),
+                                )
+                            })
+                            .when(show_mtime, |d| {
+                                d.child(
+                                    div()
+                                        .min_w(px(118.))
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(mtime_text.clone()),
+                                )
+                            })
                             .into_any_element(),
                     );
                 }
@@ -2802,6 +2853,43 @@ impl SearchApp {
                     .on_click(move |checked, _, cx| {
                         entity.update(cx, |app, cx| {
                             app.settings_skip_system = *checked;
+                            cx.notify();
+                        })
+                    })
+            })
+            .child(field_label("结果列显示", muted))
+            .child({
+                let entity = entity.clone();
+                Checkbox::new("show-size-col")
+                    .checked(self.settings_show_size)
+                    .label("大小列")
+                    .on_click(move |checked, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.settings_show_size = *checked;
+                            cx.notify();
+                        })
+                    })
+            })
+            .child({
+                let entity = entity.clone();
+                Checkbox::new("show-mtime-col")
+                    .checked(self.settings_show_mtime)
+                    .label("修改时间列")
+                    .on_click(move |checked, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.settings_show_mtime = *checked;
+                            cx.notify();
+                        })
+                    })
+            })
+            .child({
+                let entity = entity.clone();
+                Checkbox::new("show-path-col")
+                    .checked(self.settings_show_path)
+                    .label("路径 / 内容列（关闭后名称占满整行）")
+                    .on_click(move |checked, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.settings_show_path = *checked;
                             cx.notify();
                         })
                     })
