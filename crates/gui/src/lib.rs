@@ -355,8 +355,9 @@ pub struct SearchApp {
     sessions: Vec<SearchSession>,
     active: usize,
     next_session_id: u64,
-    /// 预览面板（全局一份，跟随当前标签的选中项）。
     preview: PreviewState,
+    /// 预览面板宽度（px；on_resize 实时更新，随窗口尺寸/开关预览持久化）。
+    preview_width: f32,
 
     limit: usize,
 
@@ -401,6 +402,7 @@ impl SearchApp {
 
         let mut first_session = SearchSession::new(0);
         first_session.fuzzy = config.fuzzy;
+        let preview_width = config.preview_width.unwrap_or(320.).clamp(220., 100000.);
         Self {
             settings_skip_system: config.skip_system_dirs,
             settings_use_mft: config.use_mft,
@@ -427,6 +429,7 @@ impl SearchApp {
                 is_image: false,
                 text: None,
             },
+            preview_width,
             show_settings: false,
             config,
             last_size_save: Instant::now(),
@@ -740,6 +743,7 @@ impl SearchApp {
     fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.preview.visible = visible;
         self.config.preview_visible = visible;
+        self.config.preview_width = Some(self.preview_width);
         let _ = self.config.save();
         if visible {
             self.refresh_preview(cx);
@@ -1010,8 +1014,14 @@ impl SearchApp {
             .window_size
             .map(|s| (s[0] - w).abs() > 4.0 || (s[1] - h).abs() > 4.0)
             .unwrap_or(true);
-        if changed {
+        let width_changed = self
+            .config
+            .preview_width
+            .map(|s| (s - self.preview_width).abs() > 1.0)
+            .unwrap_or(true);
+        if changed || width_changed {
             self.config.window_size = Some([w, h]);
+            self.config.preview_width = Some(self.preview_width);
             let _ = self.config.save();
             self.last_size_save = Instant::now();
         }
@@ -1554,9 +1564,26 @@ impl SearchApp {
                                 .child(
                                     resizable_panel()
                                         .child(self.preview_panel(entity.clone(), cx))
-                                        .size(px(320.))
+                                        .size(px(self.preview_width))
                                         .size_range(px(220.)..px(100000.)),
-                                ),
+                                )
+                                .on_resize({
+                                    let entity = entity.clone();
+                                    move |state, _window, cx| {
+                                        // 预览面板是组内第 2 个（下标 1）；只更新
+                                        // 内存，磁盘持久化由 save_window_size /
+                                        // 开关预览兜底。
+                                        let width = state
+                                            .read(cx)
+                                            .sizes()
+                                            .get(1)
+                                            .map(|p| f32::from(*p))
+                                            .unwrap_or(320.);
+                                        entity.update(cx, |app, _cx| {
+                                            app.preview_width = width;
+                                        });
+                                    }
+                                }),
                         )
                     })
                     .when(!self.preview.visible, |d| d.child(self.results_area(cx))),

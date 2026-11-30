@@ -34,6 +34,8 @@ pub struct Config {
     pub use_mft: bool,
     /// Whether the search result preview panel is shown.
     pub preview_visible: bool,
+    /// Remembered preview panel width in px; `None` = default (320).
+    pub preview_width: Option<f32>,
 }
 
 impl Default for Config {
@@ -51,6 +53,7 @@ impl Default for Config {
             use_cache: true,
             use_mft: true,
             preview_visible: false,
+            preview_width: None,
         }
     }
 }
@@ -611,6 +614,22 @@ mod tests {
         let id = new_snapshot_id();
         index.set_snapshot_id(id);
         save_index(index, path, id).unwrap();
+    }
+
+    #[test]
+    fn config_preview_fields_roundtrip() {
+        // 旧配置文件缺 preview_* 字段：反序列化回落默认值（serde(default)）。
+        let old: Config =
+            serde_json::from_str(r#"{"roots": ["C:\\"], "limit": 500}"#).unwrap();
+        assert!(!old.preview_visible);
+        assert_eq!(old.preview_width, None);
+        // 写入后再读回，两个字段都保留。
+        let mut c = Config::default();
+        c.preview_visible = true;
+        c.preview_width = Some(412.5);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.preview_visible);
+        assert_eq!(back.preview_width, Some(412.5));
     }
 
     #[test]

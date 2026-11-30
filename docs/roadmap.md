@@ -337,7 +337,9 @@ GUI 新增 `hit_icon` 资源可用性测试（所有分类图标都能从内嵌�
   （README 此前标注不支持的带引号多词短语）都可用；分词器 pub 导出供 GUI 拖入逻辑复用。
 - **预览面板**：gpui-component `h_resizable` 水平分割结果区与预览列（拖分隔条调宽，
   面板 `size_range` 限最小宽度），工具栏「预览」按钮开关并持久化到
-  `Config::preview_visible`。内容 = 元数据（路径/大小 `format_unix_time` 修改时间/类型）
+  `Config::preview_visible`。列宽经 `on_resize` 实时写内存，随窗口尺寸保存
+  （3 秒节流）与开关预览时即时持久化到 `Config::preview_width`，重启恢复。
+  内容 = 元数据（路径/大小 `format_unix_time` 修改时间/类型）
   + 文本预览（`content::read_text_preview` 复用内容搜索解码管线，前 64 KB，截断提示）
   + 图片（png/jpg/gif/webp/bmp/ico 用 gpui `img()` 异步加载，svg 除外）。选中变化
   （点击/键盘导航/切换标签/搜索）统一走 `refresh_preview`：key 变化才在后台线程重读，
@@ -354,5 +356,5 @@ GUI 新增 `hit_icon` 资源可用性测试（所有分类图标都能从内嵌�
 
 已知限制：拖出（结果拖到资源管理器）需 Win32 OLE `DoDragDrop` COM 实现，未做；
 预览文本 64 KB 截断处可能出现乱码字符；目录无内容预览；svg 不渲染；拖入只取首个路径
-生成 `in:` 词（多路径拖入其余忽略）；预览列宽不持久化（重开恢复默认 320px）。
+生成 `in:` 词（多路径拖入其余忽略）。
 
