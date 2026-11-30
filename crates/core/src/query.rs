@@ -1155,9 +1155,7 @@ pub fn path_ranges(parent: &str, q: &SearchQuery) -> Vec<std::ops::Range<usize>>
 
 /// 合并高亮区间（排序 + 相邻/重叠合并），供 GUI 把多来源区间（名称列的
 /// `highlight_ranges` 与 `Hit::py_ranges`）取并集。
-pub fn merge_highlight_ranges(
-    mut ranges: Vec<std::ops::Range<usize>>,
-) -> Vec<std::ops::Range<usize>> {
+pub fn merge_highlight_ranges(ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
     merge_ranges(ranges)
 }
 
