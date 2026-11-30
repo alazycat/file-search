@@ -226,6 +226,7 @@ fn focus_search_input(app: &Entity<SearchApp>, window: AnyWindowHandle, cx: &mut
 enum Tab {
     Search,
     Clean,
+    Diag,
 }
 
 /// 结果列表分组方式（纯展示，不参与搜索）。
@@ -385,6 +386,13 @@ pub struct SearchApp {
     /// 下拉内当前键盘选中条目（扁平下标：收藏在前、历史在后）。
     history_sel: Option<usize>,
 
+    /// 诊断页缓存文件大小（字节, 读取时的索引代数）；None=尚未读到。
+    diag_cache: Option<(u64, u64)>,
+    /// 诊断页缓存大小后台读取进行中（防每帧重复 spawn）。
+    diag_cache_pending: bool,
+    /// 诊断页最近一次操作的提示文案（清空缓存结果等）。
+    diag_message: Option<String>,
+
     limit: usize,
 
     show_settings: bool,
@@ -474,6 +482,9 @@ impl SearchApp {
             preview_save_pending: false,
             history_open: false,
             history_sel: None,
+            diag_cache: None,
+            diag_cache_pending: false,
+            diag_message: None,
             show_settings: false,
             config,
             last_size_save: Instant::now(),
@@ -1234,6 +1245,295 @@ impl SearchApp {
         cx.notify();
     }
 
+    /// 诊断页：后台读缓存文件大小（索引代数变化或尚未读到时重新读）。
+    fn refresh_diag_cache(&mut self, cx: &mut Context<Self>) {
+        if self.diag_cache_pending {
+            return;
+        }
+        let generation = self.store.generation.load(Ordering::Relaxed);
+        if let Some((_, cached_gen)) = self.diag_cache {
+            if cached_gen == generation {
+                return;
+            }
+        }
+        self.diag_cache_pending = true;
+        let path = store::cache_index_path();
+        cx.spawn(async move |this, cx| {
+            let size = cx
+                .background_executor()
+                .spawn(async move { std::fs::metadata(&path).map(|m| m.len()).ok() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.diag_cache = size.map(|bytes| (bytes, generation));
+                app.diag_cache_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 诊断页：清空索引缓存（删除快照文件；不影响内存中的索引，下次启动全量扫描）。
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let path = store::cache_index_path();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::remove_file(&path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let message = match &result {
+                    Ok(()) => "缓存已清空，下次启动将全量扫描".to_string(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        "缓存文件不存在，无需清空".to_string()
+                    }
+                    Err(err) => format!("清空缓存失败: {err}"),
+                };
+                app.diag_message = Some(message);
+                if result.is_ok() {
+                    app.diag_cache = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 诊断页：索引状态与缓存信息的只读展示 + 重建/清空缓存操作。
+    fn diag_content(
+        &self,
+        cx: &mut Context<Self>,
+        entity: Entity<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let stats = self.store.stats.read().clone();
+        let status = self.store.status.read().clone();
+        let snapshot_id = self.store.read_index(|i| i.snapshot_id);
+        let roots = self.config.root_paths();
+
+        let meta = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .w(px(88.))
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(value)),
+                )
+        };
+
+        let built_secs = stats
+            .built_at
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().min(u32::MAX as u64) as u32);
+        let cache_line = match self.diag_cache {
+            Some((bytes, _)) => format!(
+                "{} · {}",
+                util::human_size(bytes),
+                store::cache_index_path().display()
+            ),
+            None if self.diag_cache_pending => "读取中…".to_string(),
+            None => "缓存文件不存在".to_string(),
+        };
+
+        let section = |title: &'static str, rows: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(title),
+                )
+                .children(rows)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .px(px(14.))
+            .py(px(10.))
+            .gap_2()
+            .child(self.diag_toolbar(cx, entity))
+            .child(
+                div()
+                    .id("diag-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .child(
+                        section("运行状态", {
+                            let mut rows = vec![
+                                meta("阶段", phase_label(status.phase).to_string()).into_any_element(),
+                            ];
+                            if let Some(err) = &status.error {
+                                rows.push(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.danger)
+                                        .child(SharedString::from(err.clone()))
+                                        .into_any_element(),
+                                );
+                            }
+                            if !status.message.is_empty() {
+                                rows.push(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(status.message.clone()))
+                                        .into_any_element(),
+                                );
+                            }
+                            rows.push(
+                                meta(
+                                    "条目",
+                                    format!(
+                                        "{}（目录 {}）",
+                                        util::thousands(stats.entries),
+                                        util::thousands(stats.dirs)
+                                    ),
+                                )
+                                .into_any_element(),
+                            );
+                            rows.push(
+                                meta(
+                                    "内存占用",
+                                    util::human_size(stats.memory_bytes as u64),
+                                )
+                                .into_any_element(),
+                            );
+                            rows.push(
+                                meta(
+                                    "实时监听",
+                                    if stats.watching { "开启" } else { "关闭" }.to_string(),
+                                )
+                                .into_any_element(),
+                            );
+                            rows
+                        }),
+                    )
+                    .child(
+                        section("构建与缓存", {
+                            vec![
+                                meta(
+                                    "索引来源",
+                                    source_label(stats.source).to_string(),
+                                )
+                                .into_any_element(),
+                                meta(
+                                    "USN 回放",
+                                    usn_label(stats.journal_fresh, stats.update_batches),
+                                )
+                                .into_any_element(),
+                                meta(
+                                    "上次构建",
+                                    format!(
+                                        "耗时 {}{}",
+                                        util::human_duration(stats.build_time),
+                                        built_secs
+                                            .map(|s| format!("，{}", util::format_unix_time(s)))
+                                            .unwrap_or_default(),
+                                    ),
+                                )
+                                .into_any_element(),
+                                meta("快照 id", snapshot_id.to_string()).into_any_element(),
+                                meta("缓存文件", cache_line).into_any_element(),
+                            ]
+                        }),
+                    )
+                    .child(
+                        section(
+                            "索引目录",
+                            roots
+                                .iter()
+                                .map(|r| meta("", r.display().to_string()).into_any_element())
+                                .collect(),
+                        ),
+                    ),
+            )
+            .when_some(self.diag_message.clone(), |d, msg| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.success)
+                        .child(SharedString::from(msg)),
+                )
+            })
+    }
+
+    fn diag_toolbar(
+        &self,
+        cx: &mut Context<Self>,
+        entity: Entity<Self>,
+    ) -> impl IntoElement + use<> {
+        let busy = self.store.is_busy();
+        let muted = cx.theme().muted_foreground;
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("diag-rebuild")
+                    .label(if busy { "重建中…" } else { "重建索引" })
+                    .ghost()
+                    .small()
+                    .loading(busy)
+                    .disabled(busy)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.rebuild_index(window, cx);
+                            })
+                        }
+                    }),
+            )
+            .child(
+                Button::new("diag-clear-cache")
+                    .label("清空缓存")
+                    .ghost()
+                    .small()
+                    .disabled(busy)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.clear_cache(cx);
+                            })
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child("重建重新扫描全部索引目录；清空缓存只删除快照文件，下次启动全量扫描"),
+            )
+    }
+
     fn relaunch_elevated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match platform::relaunch_elevated() {
             Ok(()) => window.remove_window(),
@@ -1372,6 +1672,9 @@ impl Render for SearchApp {
         self.save_window_size(window);
         if self.tab == Tab::Clean {
             self.poll_clean();
+        }
+        if self.tab == Tab::Diag {
+            self.refresh_diag_cache(cx);
         }
 
         let entity = cx.entity();
@@ -1573,6 +1876,7 @@ impl Render for SearchApp {
                     .child(match self.tab {
                         Tab::Search => self.search_content(cx, entity.clone()).into_any_element(),
                         Tab::Clean => self.clean_content(cx, entity.clone()).into_any_element(),
+                        Tab::Diag => self.diag_content(cx, entity.clone()).into_any_element(),
                     })
                     .when(self.show_settings, |d| {
                         d.child(self.settings_panel(cx).into_any_element())
@@ -1601,7 +1905,8 @@ impl SearchApp {
                             .child("文件搜索"),
                     )
                     .child(self.tab_button("tab-search", "搜索", Tab::Search, entity.clone()))
-                    .child(self.tab_button("tab-clean", "磁盘清理", Tab::Clean, entity)),
+                    .child(self.tab_button("tab-clean", "磁盘清理", Tab::Clean, entity.clone()))
+                    .child(self.tab_button("tab-diag", "诊断", Tab::Diag, entity)),
             )
             .child(
                 div()
@@ -3439,6 +3744,36 @@ fn styled_text(
         .into_any_element()
 }
 
+/// 诊断页：索引阶段中文文案。
+fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Idle => "待机",
+        Phase::Loading => "加载缓存中",
+        Phase::Scanning => "扫描中",
+        Phase::Ready => "就绪",
+        Phase::Error => "出错",
+    }
+}
+
+/// 诊断页：索引来源中文文案（MFT 快扫 / 目录遍历回退）。
+fn source_label(source: IndexSource) -> &'static str {
+    match source {
+        IndexSource::Mft => "MFT 快扫",
+        IndexSource::Walker => "目录遍历",
+        IndexSource::Mixed => "混合（部分卷 MFT + 部分遍历）",
+    }
+}
+
+/// 诊断页：USN 回放状态（缓存是否被日志确认新鲜 + 累计回放批次）。
+fn usn_label(journal_fresh: bool, batches: u64) -> String {
+    let state = if journal_fresh {
+        "已确认新鲜"
+    } else {
+        "未确认/不可用"
+    };
+    format!("{state}（累计 {batches} 批次）")
+}
+
 fn empty_hint(title: &'static str, subtitle: String) -> impl IntoElement + use<> {
     div()
         .flex()
@@ -3615,5 +3950,20 @@ mod tests {
         let q = query::parse(&new_query, false);
         assert_eq!(q.under.as_deref(), Some(r#"e:\new folder"#));
         assert_eq!(q.exts, vec!["pdf"]);
+    }
+
+    #[test]
+    fn diag_labels() {
+        // 诊断页文案映射：阶段、来源、USN 状态。
+        assert_eq!(phase_label(Phase::Idle), "待机");
+        assert_eq!(phase_label(Phase::Loading), "加载缓存中");
+        assert_eq!(phase_label(Phase::Scanning), "扫描中");
+        assert_eq!(phase_label(Phase::Ready), "就绪");
+        assert_eq!(phase_label(Phase::Error), "出错");
+        assert_eq!(source_label(IndexSource::Mft), "MFT 快扫");
+        assert_eq!(source_label(IndexSource::Walker), "目录遍历");
+        assert_eq!(source_label(IndexSource::Mixed), "混合（部分卷 MFT + 部分遍历）");
+        assert_eq!(usn_label(true, 0), "已确认新鲜（累计 0 批次）");
+        assert_eq!(usn_label(false, 12), "未确认/不可用（累计 12 批次）");
     }
 }
