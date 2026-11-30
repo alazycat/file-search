@@ -131,3 +131,39 @@ fn cache_roundtrip_preserves_results() {
     assert_eq!(out.total, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn query_cache_hits_until_generation_bumps() {
+    let dir = temp_dir("qcache");
+    std::fs::write(dir.join("note.txt"), b"alpha needle content\n").unwrap();
+    let store = Arc::new(IndexStore::new(Config::default()));
+    store.install_index(build(&dir), false);
+
+    let q = query::parse("note content:needle", false);
+    let first = store.search(&q);
+    assert_eq!(first.hits.len(), 1);
+    assert_eq!(store.query_cache_len(), 1, "first search stores the result");
+
+    // 同查询再次执行：命中缓存（不新增条目，结果一致）。
+    let second = store.search(&q);
+    assert_eq!(store.query_cache_len(), 1);
+    assert_eq!(second.hits.len(), 1);
+    assert_eq!(second.hits[0].path, first.hits[0].path);
+
+    // 内容修改 + 索引重建（代数递增）→ 缓存失效，新内容可搜。
+    std::fs::write(
+        dir.join("note.txt"),
+        b"alpha needle content\nsecond needle line\n",
+    )
+    .unwrap();
+    store.install_index(build(&dir), false);
+    let q2 = query::parse("note content:second", false);
+    let third = store.search(&q2);
+    assert_eq!(
+        third.hits.len(),
+        1,
+        "fresh content must be found after cache invalidation"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

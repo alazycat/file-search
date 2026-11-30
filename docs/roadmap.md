@@ -33,6 +33,7 @@
 | ✅ | 拖出（OLE DoDragDrop） | 交互效率（高风险，需真实环境验证） | 已完成 |
 | ✅ | 匹配高亮补全（路径列 / `py:`） | 可读性 | 已完成 |
 | ✅ | 多路径拖入（`under` 多目录 OR） | 交互细节 | 已完成 |
+| ✅ | 内容搜索缓存（查询结果 + 热文本 LRU） | 重复查询提速 | 已完成 |
 | P3 | CLI watch 模式 | 自动化集成 | 1 天 |
 | P3 | 打包安装器、签名、自动更新 | 分发 | 2–3 天 |
 | P3 | CI、基准、fuzz、崩溃诊断 | 长期质量 | 2–4 天 |
@@ -487,4 +488,11 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
   路径，不变。
 - **CLI watch 模式**：`fsearch watch "查询"` 常驻监听索引变化并增量输出
   （服务层实时索引已有基础）。
+- **内容搜索缓存（已完成，B+C 方案）**：C——热文本 LRU（`crates/core/src/content.rs`
+  `RawTextCache`，键 `(path, mtime, size)` 与磁盘 metadata 校验自然失效，字节总量
+  64MB / 条目 256 双上限，命中免重复读盘，`raw_cache_stats()` 供观测）；B——
+  content: 查询结果 LRU（`crates/service/src/service.rs` `query_cache`，键
+  `(raw|fuzzy)` + 索引代数，install_index / apply_updates 递增代数即失效，
+  容量 8 条、结果 >1000 hits 不缓存，MRU 头部插入）。首次查询无收益，重复查询
+  从秒级降到毫秒级。
 

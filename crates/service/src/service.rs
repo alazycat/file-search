@@ -63,7 +63,24 @@ pub struct IndexStore {
     pub config: RwLock<Config>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     busy: AtomicBool,
+    /// content: 查询结果缓存（B 方案）：键 `(raw|fuzzy)` + 索引代数，
+    /// MRU 头部插入、容量 8 条；结果过大不缓存。
+    query_cache: Mutex<Vec<QueryCacheEntry>>,
 }
+
+/// 内容搜索查询结果缓存条目。
+#[derive(Clone)]
+struct QueryCacheEntry {
+    key: String,
+    /// 缓存写入时的索引代数；当前代数不同即失效。
+    edition: u64,
+    outcome: SearchOutcome,
+}
+
+/// 查询结果缓存容量（条）。
+const QUERY_CACHE_MAX: usize = 8;
+/// 结果命中数超过该值不缓存（clone 成本与内存收益失衡）。
+const QUERY_CACHE_MAX_HITS: usize = 1000;
 
 impl IndexStore {
     pub fn new(config: Config) -> Self {
@@ -75,6 +92,7 @@ impl IndexStore {
             config: RwLock::new(config),
             watchers: Mutex::new(Vec::new()),
             busy: AtomicBool::new(false),
+            query_cache: Mutex::new(Vec::new()),
         }
     }
 
@@ -93,6 +111,24 @@ impl IndexStore {
             let index = self.index.read();
             return query::search(&index, q);
         }
+        // 查询级结果缓存：同 (raw|fuzzy) 且索引代数未变时直接返回，
+        // 消除重复查询的全部磁盘 I/O（结果过大不缓存）。
+        let edition = self.generation.load(Ordering::Relaxed);
+        let key = format!("{}|{}", q.raw, q.fuzzy);
+        let cached = {
+            let mut cache = self.query_cache.lock();
+            cache.retain(|e| e.edition == edition);
+            if let Some(pos) = cache.iter().position(|e| e.key == key) {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry.clone()); // MRU 头部
+                Some(entry.outcome)
+            } else {
+                None
+            }
+        };
+        if let Some(outcome) = cached {
+            return outcome;
+        }
         // 内容搜索需要逐文件读磁盘（可达数秒）：候选筛选在读锁内完成，
         // 文件 I/O 放到锁外，避免长时间阻塞索引写入（重建 / USN 应用）。
         let started = Instant::now();
@@ -100,11 +136,24 @@ impl IndexStore {
             let index = self.index.read();
             query::metadata_pass(&index, q)
         };
-        query::content_pass(&candidates, q, started)
+        let outcome = query::content_pass(&candidates, q, started);
+        if outcome.hits.len() <= QUERY_CACHE_MAX_HITS {
+            let mut cache = self.query_cache.lock();
+            cache.insert(0, QueryCacheEntry { key, edition, outcome: outcome.clone() });
+            if cache.len() > QUERY_CACHE_MAX {
+                cache.pop();
+            }
+        }
+        outcome
     }
 
     pub fn total_entries(&self) -> usize {
         self.index.read().len()
+    }
+
+    /// 内容搜索查询缓存当前条目数（测试与诊断用）。
+    pub fn query_cache_len(&self) -> usize {
+        self.query_cache.lock().len()
     }
 
     /// Install a freshly built or cached index (bumps the generation counter).

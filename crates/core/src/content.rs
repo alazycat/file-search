@@ -5,10 +5,12 @@
 //! (NUL byte in the first 8 KiB) and returns the first matching line preview.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::GBK;
 
@@ -26,6 +28,10 @@ pub const TIME_BUDGET: Duration = Duration::from_secs(5);
 const BINARY_SCAN: usize = 8 * 1024;
 /// 预览行最大字符数（超出按命中位置取窗口并加 …）。
 const PREVIEW_MAX: usize = 160;
+/// 热文本缓存字节总量上限（约 64MB 内存，重复查询免重复读盘）。
+const TEXT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// 热文本缓存条目数上限（双保险）。
+const TEXT_CACHE_MAX_ENTRIES: usize = 256;
 
 /// 一个文件内的首个内容命中：行号（1 起）与围绕命中位置的行文本预览。
 #[derive(Debug, Clone)]
@@ -87,6 +93,80 @@ impl Budget {
     }
 }
 
+/// 已解码前的原始字节缓存条目：`(mtime, size)` 与磁盘不一致即失效。
+struct RawCacheEntry {
+    mtime: Option<SystemTime>,
+    size: u64,
+    raw: Arc<Vec<u8>>,
+}
+
+/// 热文本缓存：键为路径，访问序驱逐（O(n) 驱逐，容量小，可接受）。
+/// 文件被 USN/自身修改后 `(mtime, size)` 键变化 → 下次读取自然未命中并覆盖。
+struct RawTextCache {
+    map: HashMap<String, RawCacheEntry>,
+    order: Vec<String>, // 尾部 = 最近使用
+    total_bytes: usize,
+}
+
+impl RawTextCache {
+    fn get(&mut self, path: &str, mtime: Option<SystemTime>, size: u64) -> Option<Arc<Vec<u8>>> {
+        let e = self.map.get(path)?;
+        if e.mtime != mtime || e.size != size {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().rposition(|p| p == path) {
+            let p = self.order.remove(pos);
+            self.order.push(p);
+        }
+        Some(e.raw.clone())
+    }
+
+    fn put(&mut self, path: String, mtime: Option<SystemTime>, size: u64, raw: Arc<Vec<u8>>) {
+        if let Some(old) = self.map.remove(&path) {
+            self.total_bytes -= old.raw.len();
+            if let Some(pos) = self.order.iter().position(|p| p == &path) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_bytes += raw.len();
+        self.order.push(path.clone());
+        self.map.insert(path, RawCacheEntry { mtime, size, raw });
+        while self.total_bytes > TEXT_CACHE_MAX_BYTES
+            || self.map.len() > TEXT_CACHE_MAX_ENTRIES
+        {
+            let Some(oldest) = self.order.first().cloned() else {
+                break;
+            };
+            self.order.remove(0);
+            if let Some(old) = self.map.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.raw.len());
+            }
+        }
+    }
+}
+
+static RAW_CACHE: OnceLock<Mutex<RawTextCache>> = OnceLock::new();
+static RAW_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static RAW_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn raw_cache() -> &'static Mutex<RawTextCache> {
+    RAW_CACHE.get_or_init(|| {
+        Mutex::new(RawTextCache {
+            map: HashMap::new(),
+            order: Vec::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+/// 缓存命中/未命中统计（测试与诊断用）。
+pub fn raw_cache_stats() -> (u64, u64) {
+    (
+        RAW_CACHE_HITS.load(AtomicOrdering::Relaxed),
+        RAW_CACHE_MISSES.load(AtomicOrdering::Relaxed),
+    )
+}
+
 /// 读取单个文件并匹配全部内容词（AND）。
 ///
 /// `size_hint` 来自索引（可能过期，读取时仍有上限兜底）；返回 None 表示
@@ -129,12 +209,34 @@ pub fn read_text_preview(path: &str, max_bytes: u64) -> Option<String> {
     decode(&raw).map(|t| t.into_owned())
 }
 
-fn read_capped(path: &str) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
-    let mut raw = Vec::with_capacity(64 * 1024);
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > MAX_FILE_BYTES {
+/// 读取文件头部原始字节（带热文本缓存）：先 `metadata` 校验 `(mtime, size)`
+/// 键，命中直接共享 `Arc` 免读盘；未命中读盘后插入缓存。文件被修改后键
+/// 变化自然失效（USN 无需联动）。返回 `Arc<Vec<u8>>` 供并行扫描共享。
+fn read_capped(path: &str) -> Option<Arc<Vec<u8>>> {
+    let md = std::fs::metadata(path).ok()?;
+    let size = md.len();
+    if size > MAX_FILE_BYTES {
         return None;
+    }
+    let mtime = md.modified().ok();
+    {
+        let mut cache = raw_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(raw) = cache.get(path, mtime, size) {
+            RAW_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Some(raw);
+        }
+        RAW_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    let raw = Arc::new(bytes);
+    {
+        let mut cache = raw_cache().lock().unwrap_or_else(|p| p.into_inner());
+        cache.put(path.to_string(), mtime, size, raw.clone());
     }
     Some(raw)
 }
@@ -366,6 +468,25 @@ mod tests {
         let budget = Budget::new(1 << 30, Duration::from_secs(0));
         assert!(find_in_file(&path, 100, &["needle".to_string()], &budget).is_none());
         assert!(budget.truncated());
+    }
+
+    #[test]
+    fn raw_cache_hits_and_invalidates() {
+        let dir = TempDir::new("cache");
+        let path = dir.write("cache.txt", b"needle one\n");
+        assert!(find_in_file(&path, 100, &["needle".to_string()], &Budget::start()).is_some());
+        let (h1, m1) = raw_cache_stats();
+        // 第二次同文件读取：命中缓存（未命中数不再增长）。
+        assert!(find_in_file(&path, 100, &["needle".to_string()], &Budget::start()).is_some());
+        let (h2, m2) = raw_cache_stats();
+        assert!(h2 > h1);
+        assert_eq!(m2, m1);
+        // 修改文件（内容变长 → size 变化）→ 键失效 → 新内容可匹配。
+        std::fs::write(&path, b"needle one\nneedle two longer\n").unwrap();
+        let m = find_in_file(&path, 100, &["two longer".to_string()], &Budget::start()).unwrap();
+        assert_eq!(m.line_no, 2);
+        let (_, m3) = raw_cache_stats();
+        assert!(m3 > m2);
     }
 
     #[test]
