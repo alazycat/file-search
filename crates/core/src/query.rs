@@ -84,7 +84,8 @@ pub struct SearchQuery {
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     /// Lowercase path prefix, `\`-separated.
-    pub under: Option<String>,
+    /// 多目录过滤（OR）：任一 `in:` 词命中即通过；空 = 不过滤。
+    pub unders: Vec<String>,
     /// 内容搜索词（`content:` / `grep:` 前缀），小写；多个词之间 AND。
     pub content: Vec<String>,
     /// 修改时间过滤（`mtime:` 前缀），Unix 秒，含端点。
@@ -110,7 +111,7 @@ impl Default for SearchQuery {
             kind: Kind::Any,
             min_size: None,
             max_size: None,
-            under: None,
+            unders: Vec::new(),
             content: Vec::new(),
             min_mtime: None,
             max_mtime: None,
@@ -135,7 +136,7 @@ impl SearchQuery {
             && self.min_mtime.is_none()
             && self.max_mtime.is_none()
             && self.sort == SortSpec::default()
-            && self.under.is_none()
+            && self.unders.is_empty()
             && self.content.is_empty()
     }
 
@@ -315,7 +316,7 @@ pub fn parse(raw: &str, fuzzy: bool) -> SearchQuery {
                 l.pop();
             }
             if !l.is_empty() {
-                q.under = Some(l);
+                q.unders.push(l);
             }
             continue;
         }
@@ -932,16 +933,8 @@ fn matches_common(index: &Index, i: usize, q: &SearchQuery, name: &str, path: &s
     {
         return false;
     }
-    if let Some(under) = &q.under {
-        if !starts_with_ci(path, under) {
-            return false;
-        }
-        if path.len() > under.len()
-            && !under.ends_with('\\')
-            && path.as_bytes()[under.len()] != b'\\'
-        {
-            return false;
-        }
+    if !q.unders.is_empty() && !q.unders.iter().any(|u| is_under_dir(path, u)) {
+        return false;
     }
     if !q.excludes.is_empty()
         && q.excludes
@@ -1140,15 +1133,33 @@ fn pinyin_highlight(name: &str, pinyin: &str, q: &SearchQuery) -> Vec<std::ops::
         .collect()
 }
 
+/// 路径是否位于 `under` 目录之下（大小写不敏感；边界处必须是路径分隔符）。
+fn is_under_dir(path: &str, under: &str) -> bool {
+    if !starts_with_ci(path, under) {
+        return false;
+    }
+    if path.len() > under.len()
+        && !under.ends_with('\\')
+        && path.as_bytes()[under.len()] != b'\\'
+    {
+        return false;
+    }
+    true
+}
+
 /// 父目录路径列高亮：普通词条（Substr/Regex/Fuzzy）在父目录文本中的命中，
-/// 加上 `in:`/`path:` 目录前缀——路径过滤要求命中项位于 under 之下，故父目录
-/// 以 under 开头时其字节长度即为命中区间（lower 折叠保持字节对齐）。
+/// 加上 `in:`/`path:` 目录前缀——父目录命中任一 under 目录时高亮最长命中
+/// 前缀（多目录前缀可能互相嵌套，最长者语义最准确；lower 折叠保持字节对齐）。
 pub fn path_ranges(parent: &str, q: &SearchQuery) -> Vec<std::ops::Range<usize>> {
     let mut ranges = highlight_ranges(parent, q);
-    if let Some(under) = &q.under {
-        if starts_with_ci(parent, under) {
-            ranges.push(0..under.len());
+    let mut best: Option<&String> = None;
+    for u in &q.unders {
+        if starts_with_ci(parent, u) && best.map_or(true, |b| u.len() > b.len()) {
+            best = Some(u);
         }
+    }
+    if let Some(u) = best {
+        ranges.push(0..u.len());
     }
     merge_ranges(ranges)
 }
@@ -1388,7 +1399,7 @@ mod tests {
         let q = parse("ext:rs,py size:>1mb in:D:/code type:file report", true);
         assert_eq!(q.exts, vec!["rs", "py"]);
         assert_eq!(q.min_size, Some(1024 * 1024 + 1));
-        assert_eq!(q.under.as_deref(), Some("d:\\code"));
+        assert_eq!(q.unders, vec!["d:\\code"]);
         assert_eq!(q.kind, Kind::File);
         assert!(q.fuzzy);
         assert_eq!(q.terms.len(), 1);
@@ -1406,6 +1417,31 @@ mod tests {
             Some((Some(1024), Some(2 * 1024 * 1024)))
         );
         assert_eq!(parse_size("garbage"), None);
+    }
+
+    #[test]
+    fn multiple_under_dirs_or() {
+        // 多个 in: 词全部收集（顺序保留）。
+        let q = parse(r#"in:"D:\code" in:"C:\Users""#, false);
+        assert_eq!(q.unders, vec![r#"d:\code"#, r#"c:\users"#]);
+        // 过滤 OR：任一目录命中即通过（无文本词 = under 内全部条目）。
+        let index = sample();
+        let hits = search(&index, &q);
+        let paths: Vec<&str> = hits.hits.iter().map(|h| h.path.as_str()).collect();
+        assert!(paths.contains(&"D:\\code\\rust\\main.rs"));
+        assert!(paths.contains(&"C:\\Users\\Jin\\Documents\\notes.txt"));
+        // 两个目录之外的命中被排除。
+        assert!(!paths.contains(&"D:\\Games\\report.bin"));
+        // 尾部分隔符与嵌套目录（最长前缀命中）。
+        let q2 = parse(r#"in:"D:\code\" in:"D:\code\rust""#, false);
+        assert_eq!(q2.unders, vec!["d:\\code", "d:\\code\\rust"]);
+        let nested = path_ranges(
+            r#"D:\code\rust\deep\x.rs"#,
+            &parse(r#"in:"D:\code" in:"D:\code\rust""#, false),
+        );
+        // 最长命中目录前缀（d:\code\rust）被高亮。
+        let hit_len = "d:\\code\\rust".len();
+        assert!(nested.contains(&(0..hit_len)));
     }
 
     #[test]
@@ -1902,7 +1938,7 @@ mod tests {
         assert_eq!(split_tokens(r#"content:"multi word"#), vec![r#"content:"multi word"#]);
         // 前缀后接引号路径，剥引号后完整。
         let q = parse(r#"in:"D:\My Files" ext:pdf"#, false);
-        assert_eq!(q.under.as_deref(), Some(r#"d:\my files"#));
+        assert_eq!(q.unders, vec![r#"d:\my files"#]);
         assert_eq!(q.exts, vec!["pdf"]);
         // 带引号多词短语（此前 README 标注不支持）。
         let q = parse(r#"content:"hello world""#, false);

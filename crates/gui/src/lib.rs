@@ -1221,9 +1221,9 @@ impl SearchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(first) = paths.first() else {
+        if paths.is_empty() {
             return;
-        };
+        }
         if self.show_settings {
             let mut cur = self.settings_roots.read(cx).value().to_string();
             for p in paths.iter() {
@@ -1236,15 +1236,26 @@ impl SearchApp {
             window.push_notification(Notification::success("已把拖入路径加入索引目录"), cx);
             return;
         }
-        let target = if first.is_dir() {
-            first.clone()
-        } else {
-            first
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| first.clone())
-        };
-        let token = quote_token(&format!("in:{}", target.display()));
+        // 多路径拖入：每个路径取目录（文件取父目录），去重保序，
+        // 组合为多个 `in:` 词（查询层多目录 OR，任一命中即通过）。
+        let mut dirs: Vec<String> = Vec::new();
+        for p in paths.iter() {
+            let d = if p.is_dir() {
+                p.clone()
+            } else {
+                p.parent()
+                    .map(|x| x.to_path_buf())
+                    .unwrap_or_else(|| p.clone())
+            };
+            let s = d.to_string_lossy().to_string();
+            if !dirs.contains(&s) {
+                dirs.push(s);
+            }
+        }
+        let tokens: Vec<String> = dirs
+            .iter()
+            .map(|d| quote_token(&format!("in:{d}")))
+            .collect();
         // 引号感知分词，避免拆散已有的带引号 token。
         let terms: Vec<String> = query::split_tokens(&self.session().query_text)
             .into_iter()
@@ -1254,7 +1265,7 @@ impl SearchApp {
                 !low.starts_with("in:") && !low.starts_with("path:")
             })
             .collect();
-        let new_query = format!("{} {token}", terms.join(" "))
+        let new_query = format!("{} {}", terms.join(" "), tokens.join(" "))
             .trim()
             .to_string();
         self.session_mut().query_text = new_query.clone();
@@ -4211,8 +4222,20 @@ mod tests {
         );
         assert_eq!(new_query, r#"report ext:pdf "in:E:\new folder""#);
         let q = query::parse(&new_query, false);
-        assert_eq!(q.under.as_deref(), Some(r#"e:\new folder"#));
+        assert_eq!(q.unders, vec![r#"e:\new folder"#]);
         assert_eq!(q.exts, vec!["pdf"]);
+        // 多路径拖入：两个目录组合为两个 in: 词，解析为多目录 OR。
+        let multi = format!(
+            "{} {}",
+            terms.join(" "),
+            vec![
+                quote_token(&format!("in:{}", r#"D:\work"#)),
+                quote_token(&format!("in:{}", r#"E:\new folder"#)),
+            ]
+            .join(" ")
+        );
+        let q2 = query::parse(&multi, false);
+        assert_eq!(q2.unders, vec![r#"d:\work"#, r#"e:\new folder"#]);
     }
 
     #[test]

@@ -365,8 +365,7 @@ GUI 新增 `hit_icon` 资源可用性测试（所有分类图标都能从内嵌�
 （引号 token 不被拆散、`in:` 正确解析）。
 
 已知限制：拖出（结果拖到资源管理器）需 Win32 OLE `DoDragDrop` COM 实现，未做；
-预览文本 64 KB 截断处可能出现乱码字符；目录无内容预览；svg 不渲染；拖入只取首个路径
-生成 `in:` 词（多路径拖入其余忽略）。
+预览文本 64 KB 截断处可能出现乱码字符；目录无内容预览；svg 不渲染。
 
 ### 12. 搜索历史与收藏查询（已完成）
 
@@ -474,8 +473,12 @@ pin 置顶与上限 / unpin / roundtrip）；GUI 全部既有测试通过。
   `py:` 拼音映射——`pinyin::map_range_to_name` 按首字母串生成规则（ASCII 字母原样、汉字
   1 首字母、其余丢弃）把拼音命中位置映射回原字符，search 时算好存入 `Hit::py_ranges`
   （内容搜索路径锁外无 index 为空），GUI 名称列经 `merge_highlight_ranges` 与字面命中取并集。
-- **多路径拖入**：`SearchQuery::under` 从单个 `Option<String>` 扩为多目录 OR
-  （core 查询层 + GUI 拖入逻辑）。
+- **多路径拖入（已完成）**：`SearchQuery::under: Option<String>` 扩为
+  `unders: Vec<String>`——多个 `in:` 词全部收集，路径过滤改任一目录命中即通过
+  （OR，`is_under_dir` 辅助保持分隔符边界检查），`path_ranges` 高亮最长命中目录
+  前缀（嵌套目录语义最准确）。GUI `handle_drop` 查询模式收集全部拖入路径的目录
+  集合（文件取父目录，去重保序）组合为多个 `in:` 词；设置面板打开时本就追加全部
+  路径，不变。
 - **CLI watch 模式**：`fsearch watch "查询"` 常驻监听索引变化并增量输出
   （服务层实时索引已有基础）。
 
