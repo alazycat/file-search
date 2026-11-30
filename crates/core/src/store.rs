@@ -61,6 +61,8 @@ pub struct Config {
     pub hotkey: String,
     /// 开机自启（HKCU Run 键）。
     pub launch_on_startup: bool,
+    /// 关闭按钮最小化到托盘（false = 直接退出；默认 true，托盘菜单始终可退出）。
+    pub close_to_tray: bool,
 }
 
 /// serde 旧配置回落值：三列全部显示。
@@ -97,6 +99,7 @@ impl Default for Config {
             show_path_col: true,
             hotkey: default_hotkey(),
             launch_on_startup: false,
+            close_to_tray: true,
         }
     }
 }
@@ -700,6 +703,8 @@ mod tests {
         // 热键缺省回落 ctrl+alt+f，自启缺省关闭。
         assert_eq!(old.hotkey, "ctrl+alt+f");
         assert!(!old.launch_on_startup);
+        // 关闭按钮最小化到托盘缺省开启（旧配置缺字段）。
+        assert!(old.close_to_tray);
         // 写入后再读回，字段都保留。
         let mut c = Config::default();
         c.preview_visible = true;
@@ -709,6 +714,7 @@ mod tests {
         c.show_path_col = false;
         c.hotkey = "alt+space".to_string();
         c.launch_on_startup = true;
+        c.close_to_tray = false;
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(back.preview_visible);
         assert_eq!(back.preview_width, Some(412.5));
@@ -717,6 +723,7 @@ mod tests {
         assert!(!back.show_path_col);
         assert_eq!(back.hotkey, "alt+space");
         assert!(back.launch_on_startup);
+        assert!(!back.close_to_tray);
     }
 
     #[test]

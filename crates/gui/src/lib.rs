@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -98,7 +98,15 @@ actions!(
     ]
 );
 
+/// 「关闭按钮最小化到托盘」运行时开关：`on_window_should_close` 回调（无实体
+/// 访问）与设置面板共享；启动与保存设置时从配置写入。
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
+
 pub fn run() {
+    // 单实例：已有实例时唤起其主窗口并直接退出本进程。
+    if !platform::acquire_single_instance() {
+        return;
+    }
     let config = Config::load();
     let theme_choice = ThemeChoice::parse(&config.theme);
     let store = Arc::new(IndexStore::new(config.clone()));
@@ -156,15 +164,25 @@ pub fn run() {
 
             // 全局热键：回调直接 Win32 切换主窗口（不依赖 gpui 实体，无跨线程问题）；
             // 开机自启与配置双向同步（幂等自愈）。
+            // 托盘：左键与热键同行为；菜单动作经 channel 交给 UI ticker 处理。
+            let (tray_tx, tray_rx) = mpsc::channel();
             {
                 let hotkey = store.config.read().hotkey.clone();
                 let autostart = store.config.read().launch_on_startup;
+                CLOSE_TO_TRAY.store(store.config.read().close_to_tray, Ordering::Relaxed);
                 let toggle: Arc<dyn Fn() + Send + Sync> = Arc::new(platform::toggle_main_window);
-                if let Err(err) = platform::register_global_hotkey(&hotkey, toggle) {
+                if let Err(err) = platform::register_global_hotkey(&hotkey, toggle.clone()) {
                     eprintln!("全局热键注册失败: {err}");
                 }
                 if let Err(err) = platform::set_launch_on_startup(autostart) {
                     eprintln!("开机自启同步失败: {err}");
+                }
+                let on_action: Arc<dyn Fn(platform::TrayAction) + Send + Sync> =
+                    Arc::new(move |action| {
+                        let _ = tray_tx.send(action);
+                    });
+                if let Err(err) = platform::init_tray(toggle, on_action) {
+                    eprintln!("托盘初始化失败: {err}");
                 }
             }
 
@@ -181,6 +199,15 @@ pub fn run() {
 
             let store_for_app = store.clone();
             let (window_handle, app) = gpui_kit::open_window(options, cx, move |window, cx| {
+                // 关闭按钮：开启「最小化到托盘」时拦截关闭并隐藏窗口，保持常驻。
+                window.on_window_should_close(cx, |_window, _cx| {
+                    if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+                        platform::hide_main_window();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let query_input = cx.new(|cx| {
                     InputState::new(window, cx)
                         .placeholder("搜索文件…  例: report ext:pdf · size:>10mb · in:D:\\work")
@@ -197,6 +224,7 @@ pub fn run() {
                         settings_excludes,
                         settings_limit,
                         settings_hotkey,
+                        tray_rx,
                         window,
                         cx,
                     )
@@ -446,6 +474,10 @@ pub struct SearchApp {
     settings_hotkey: Entity<InputState>,
     /// 设置面板暂存：开机自启。
     settings_autostart: bool,
+    /// 设置面板暂存：关闭按钮最小化到托盘。
+    settings_close_to_tray: bool,
+    /// 托盘菜单动作（tick 里轮询处理；quit/重建需在 gpui 上下文执行）。
+    tray_rx: Receiver<platform::TrayAction>,
     settings_skip_system: bool,
     settings_use_mft: bool,
     /// 设置面板暂存：结果行大小列显隐。
@@ -501,6 +533,7 @@ impl SearchApp {
         settings_excludes: Entity<TextareaState>,
         settings_limit: Entity<InputState>,
         settings_hotkey: Entity<InputState>,
+        tray_rx: Receiver<platform::TrayAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -549,6 +582,8 @@ impl SearchApp {
             settings_skip_system: config.skip_system_dirs,
             settings_use_mft: config.use_mft,
             settings_autostart: config.launch_on_startup,
+            settings_close_to_tray: config.close_to_tray,
+            tray_rx,
             settings_show_size: config.show_size_col,
             settings_show_mtime: config.show_mtime_col,
             settings_show_path: config.show_path_col,
@@ -640,6 +675,20 @@ impl SearchApp {
         session.row_of_hit = row_of_hit;
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
+        // 托盘菜单动作（须在 gpui 上下文中执行）。
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                platform::TrayAction::Rebuild => {
+                    self.store.rebuild(None);
+                    cx.notify();
+                }
+                platform::TrayAction::Quit => {
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+
         let mut changed = self.maybe_search(cx);
         changed |= self.poll_clean();
         let busy = self.store.is_busy()
@@ -1347,6 +1396,7 @@ impl SearchApp {
         self.settings_show_mtime = self.config.show_mtime_col;
         self.settings_show_path = self.config.show_path_col;
         self.settings_autostart = self.config.launch_on_startup;
+        self.settings_close_to_tray = self.config.close_to_tray;
         let hotkey_text = self.config.hotkey.clone();
         self.settings_hotkey.update(cx, |state, cx| {
             state.set_value(hotkey_text, window, cx);
@@ -1397,6 +1447,7 @@ impl SearchApp {
         config.show_path_col = self.settings_show_path;
         config.hotkey = hotkey_text;
         config.launch_on_startup = self.settings_autostart;
+        config.close_to_tray = self.settings_close_to_tray;
         self.use_mft = self.settings_use_mft;
         *self.store.config.write() = config.clone();
         self.limit = config.limit;
@@ -1412,6 +1463,8 @@ impl SearchApp {
         if let Err(err) = platform::set_launch_on_startup(config.launch_on_startup) {
             window.push_notification(Notification::error(format!("开机自启设置失败: {err}")), cx);
         }
+        // 关闭按钮行为立即生效（供 on_window_should_close 回调读取）。
+        CLOSE_TO_TRAY.store(self.settings_close_to_tray, Ordering::Relaxed);
         self.store.rebuild(None);
         self.show_settings = false;
         // 主题选择即时生效（跟随系统按当前注册表值解析一次）。
@@ -2977,6 +3030,18 @@ impl SearchApp {
                                     cx,
                                 );
                             }
+                            cx.notify();
+                        })
+                    })
+            })
+            .child({
+                let entity = entity.clone();
+                Checkbox::new("close-to-tray")
+                    .checked(self.settings_close_to_tray)
+                    .label("关闭按钮最小化到托盘（不退出，托盘菜单可退出）")
+                    .on_click(move |checked, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.settings_close_to_tray = *checked;
                             cx.notify();
                         })
                     })

@@ -133,19 +133,48 @@ pub fn unregister_global_hotkey() {
     }
 }
 
-/// 切换主窗口（「文件搜索」）可见性：可见则隐藏，否则恢复并前置。
-pub fn toggle_main_window() {
+/// 查找主窗口句柄（标题「文件搜索」）。
+fn main_window_hwnd() -> Option<HWND> {
     unsafe {
         let title: Vec<u16> = "文件搜索".encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd: HWND = FindWindowW(std::ptr::null(), title.as_ptr());
         if hwnd.is_null() {
-            return;
-        }
-        if IsWindowVisible(hwnd) != 0 {
-            ShowWindow(hwnd, SW_HIDE);
+            None
         } else {
+            Some(hwnd)
+        }
+    }
+}
+
+/// 显示主窗口（恢复并前置；热键与托盘共用）。
+pub fn show_main_window() {
+    if let Some(hwnd) = main_window_hwnd() {
+        unsafe {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// 隐藏主窗口（连同任务栏按钮消失）。
+pub fn hide_main_window() {
+    if let Some(hwnd) = main_window_hwnd() {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// 切换主窗口可见性：可见则隐藏，否则恢复并前置。
+pub fn toggle_main_window() {
+    if let Some(hwnd) = main_window_hwnd() {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
         }
     }
 }

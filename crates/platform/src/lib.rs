@@ -5,10 +5,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::GetLastError;
+
+#[cfg(windows)]
 mod drag_out;
 
 #[cfg(windows)]
 mod hotkey;
+
+#[cfg(windows)]
+mod tray;
+
+/// 托盘菜单动作（GUI 在 gpui 上下文中执行；非 Windows 平台无托盘）。
+#[cfg(windows)]
+pub use tray::TrayAction;
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Rebuild,
+    Quit,
+}
 
 /// 全局热键解析为 `(修饰键, 虚拟键码)`（设置校验复用）。
 #[cfg(windows)]
@@ -313,6 +330,66 @@ pub fn launch_on_startup_enabled() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// 注册系统托盘（左键切换主窗口；菜单动作经 `on_action` 交还 GUI）。
+pub fn init_tray(
+    on_toggle: Arc<dyn Fn() + Send + Sync>,
+    on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tray::init_tray(on_toggle, on_action)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (on_toggle, on_action);
+        Ok(())
+    }
+}
+
+/// 显示主窗口（恢复并前置；托盘菜单与单实例唤起共用）。
+pub fn show_main_window() {
+    #[cfg(windows)]
+    {
+        hotkey::show_main_window();
+    }
+}
+
+/// 隐藏主窗口（关闭按钮最小化到托盘时调用）。
+pub fn hide_main_window() {
+    #[cfg(windows)]
+    {
+        hotkey::hide_main_window();
+    }
+}
+
+/// 单实例互斥体：返回 false 表示已有实例（其主窗口已被唤起），调用方应退出。
+/// 本进程持有命名 mutex 直到退出（内核对象随进程清理，无需显式 CloseHandle）。
+pub fn acquire_single_instance() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\FileSearchSingleInstance"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            // 创建失败（罕见）防御性放行，不阻止启动。
+            return true;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            hotkey::show_main_window();
+            return false;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
